@@ -15,8 +15,6 @@ import {
 } from 'lucide-react';
 import { AgyStarLogo } from '../AgyStarLogo';
 import {
-  getActiveSession,
-  getFolderBasename,
   useTelemetryStore,
   type NavTab,
 } from '../../store/useTelemetryStore';
@@ -36,7 +34,8 @@ export function Sidebar() {
   const setActiveTab = useTelemetryStore((s) => s.setActiveTab);
   const sessions = useTelemetryStore((s) => s.sessions);
   const activeSessionId = useTelemetryStore((s) => s.activeSessionId);
-  const activeSession = useTelemetryStore(getActiveSession);
+  const userDisplayName = useTelemetryStore((s) => s.userDisplayName);
+  const setUserDisplayName = useTelemetryStore((s) => s.setUserDisplayName);
   const selectSession = useTelemetryStore((s) => s.selectSession);
   const renameSession = useTelemetryStore((s) => s.renameSession);
   const deleteSession = useTelemetryStore((s) => s.deleteSession);
@@ -308,13 +307,19 @@ export function Sidebar() {
 
           {/* Pinned Bottom Footer */}
           <div className="gm-sidebar__footer">
-            <div className="gm-sidebar__user" title={activeSession.workspacePath}>
+            <div className="gm-sidebar__user" title="Click to edit your name">
               <span className="gm-sidebar__avatar">
                 <AgyStarLogo size={14} />
               </span>
-              <span className="gm-sidebar__ws-name">
-                {getFolderBasename(activeSession.workspacePath)}
-              </span>
+              <input
+                type="text"
+                className="gm-sidebar__name-input"
+                value={userDisplayName}
+                onChange={(e) => setUserDisplayName(e.target.value)}
+                placeholder="Your name"
+                aria-label="Your display name"
+                maxLength={32}
+              />
             </div>
 
             <button
@@ -361,17 +366,18 @@ export function Sidebar() {
             <Pencil size={14} strokeWidth={1.75} />
             <span>Rename</span>
           </button>
-          {sessions.length > 1 && (
-            <button
-              type="button"
-              role="menuitem"
-              className="gm-chat-ctx-menu__item gm-chat-ctx-menu__item--danger"
-              onClick={() => handleDelete(menuSession.id)}
-            >
-              <Trash2 size={14} strokeWidth={1.75} />
-              <span>Delete</span>
-            </button>
-          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="gm-chat-ctx-menu__item gm-chat-ctx-menu__item--danger"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleDelete(menuSession.id);
+            }}
+          >
+            <Trash2 size={14} strokeWidth={1.75} />
+            <span>Delete</span>
+          </button>
         </div>
       )}
 

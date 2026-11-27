@@ -2731,3 +2731,32 @@
 .is-electron .gm-inspector-pane__inner {
   padding-top: 38px;
 }
+
+/* Editable Display Name Input in Sidebar Footer */
+.gm-sidebar__name-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 400;
+  outline: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.gm-sidebar__name-input::placeholder {
+  color: var(--text-muted);
+}
+
+.gm-sidebar__name-input:hover {
+  background: var(--surface-hover);
+}
+
+.gm-sidebar__name-input:focus {
+  background: var(--bg-canvas);
+  border-color: var(--border-hover);
+}

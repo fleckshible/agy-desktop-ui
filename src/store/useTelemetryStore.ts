@@ -404,6 +404,7 @@ export interface TelemetryState {
   agyVersion: string | null;
 
   // Global Defaults & Settings
+  userDisplayName: string;
   defaultWorkspacePath: string;
   recentPaths: string[];
   approvalPolicy: ApprovalPolicy;
@@ -427,6 +428,7 @@ export interface TelemetryState {
   setBridgeConnected: (connected: boolean) => void;
   setAuthRequired: (required: boolean) => void;
   setAgyStatus: (installed: boolean, version?: string) => void;
+  setUserDisplayName: (name: string) => void;
   hydrateDefaultWorkspacePath: (path: string) => void;
   setDefaultWorkspacePath: (path: string) => void;
   setApprovalPolicy: (policy: ApprovalPolicy) => void;
@@ -551,6 +553,7 @@ export const useTelemetryStore = create<TelemetryState>()(
       agyInstalled: null,
       agyVersion: null,
 
+      userDisplayName: '',
       defaultWorkspacePath: DEFAULT_PATH,
       recentPaths: [DEFAULT_PATH],
       approvalPolicy: 'always-ask',
@@ -574,6 +577,7 @@ export const useTelemetryStore = create<TelemetryState>()(
         set((s) => (s.authRequired === authRequired ? s : { authRequired })),
       setAgyStatus: (agyInstalled, version) =>
         set({ agyInstalled, agyVersion: version ?? null }),
+      setUserDisplayName: (userDisplayName) => set({ userDisplayName }),
       hydrateDefaultWorkspacePath: (homePath) =>
         set((s) => {
           const clean = homePath.trim();
@@ -694,17 +698,46 @@ export const useTelemetryStore = create<TelemetryState>()(
           };
         }),
 
-      deleteSession: (sessionId) =>
+      deleteSession: (sessionId) => {
         set((s) => {
-          if (s.sessions.length <= 1) return s;
           const remaining = s.sessions.filter((sess) => sess.id !== sessionId);
+          if (remaining.length === 0) {
+            const freshId = makeId('session');
+            const fresh: ChatSession = {
+              id: freshId,
+              title: 'New chat',
+              updatedAt: 'Just now',
+              workspacePath: s.defaultWorkspacePath,
+              selectedModel: 'gemini-4-neon',
+              plannerModel: 'gemini-4-neon',
+              executorModel: 'gemini-4-hydrogen',
+              thinkingLevel: 'medium',
+              swarmEnabled: true,
+              agentState: 'IDLE',
+              messages: [],
+              steps: [],
+              activeDiff: null,
+              pendingApproval: null,
+              pendingApprovals: [],
+              runLog: [],
+              tokenUsage: emptyUsage(),
+            };
+            return {
+              sessions: [fresh],
+              activeSessionId: freshId,
+              activeTab: 'chat',
+            };
+          }
           const nextActive =
             s.activeSessionId === sessionId ? remaining[0].id : s.activeSessionId;
           return {
             sessions: remaining,
             activeSessionId: nextActive,
           };
-        }),
+        });
+        // Flush immediately so deleting a chat is persisted right away
+        window.setTimeout(() => flushPersistedState(), 0);
+      },
 
       setSessionWorkspacePath: (path, sessionId) =>
         set((s) => {
@@ -1152,6 +1185,7 @@ export const useTelemetryStore = create<TelemetryState>()(
       partialize: (state) => ({
         sessions: state.sessions,
         activeSessionId: state.activeSessionId,
+        userDisplayName: state.userDisplayName,
         defaultWorkspacePath: state.defaultWorkspacePath,
         recentPaths: state.recentPaths,
         approvalPolicy: state.approvalPolicy,
