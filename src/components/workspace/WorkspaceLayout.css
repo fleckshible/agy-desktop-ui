@@ -2760,3 +2760,35 @@
   background: var(--bg-canvas);
   border-color: var(--border-hover);
 }
+
+/* Scrollable dynamic live model list & Account Plan Quota card */
+.gm-model-list-scroll {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gm-model-empty {
+  padding: 12px 10px;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+
+.gm-quota-note-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.gm-quota-note-card__left {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}

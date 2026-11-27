@@ -31,15 +31,13 @@ import {
   X,
 } from 'lucide-react';
 import {
-  EXECUTOR_MODELS,
-  MODEL_CATALOG,
-  PLANNER_MODELS,
+  formatModelIdFallback,
   getActiveSession,
   useTelemetryStore,
   type AgentState,
   type FeedMessage,
+  type LiveModelEntry,
   type StepItem,
-  type ThinkingLevel,
 } from '../../store/useTelemetryStore';
 import { liveAcpClient } from '../../engine/LiveAcpClient';
 
@@ -413,23 +411,20 @@ const MessageItem = memo(function MessageItem({
 
 const EMPTY_STEPS: StepItem[] = [];
 
-const EFFORT_LABELS: Record<ThinkingLevel, string> = {
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-};
-
 export function MainWorkspace() {
   const activeSession = useTelemetryStore(getActiveSession);
   const authRequired = useTelemetryStore((s) => s.authRequired);
   const agyInstalled = useTelemetryStore((s) => s.agyInstalled);
+  const bridgeConnected = useTelemetryStore((s) => s.bridgeConnected);
+  const liveModels = useTelemetryStore((s) => s.liveModels);
+  const modelConfigId = useTelemetryStore((s) => s.modelConfigId);
+  const effortConfigId = useTelemetryStore((s) => s.effortConfigId);
+  const acpConfigLoaded = useTelemetryStore((s) => s.acpConfigLoaded);
   const setAgyStatus = useTelemetryStore((s) => s.setAgyStatus);
   const recentPaths = useTelemetryStore((s) => s.recentPaths);
   const mcpServers = useTelemetryStore((s) => s.mcpServers);
   const toggleMcpServer = useTelemetryStore((s) => s.toggleMcpServer);
   const setSessionModel = useTelemetryStore((s) => s.setSessionModel);
-  const setSessionPlannerModel = useTelemetryStore((s) => s.setSessionPlannerModel);
-  const setSessionExecutorModel = useTelemetryStore((s) => s.setSessionExecutorModel);
   const setSessionThinkingLevel = useTelemetryStore((s) => s.setSessionThinkingLevel);
   const setSessionWorkspacePath = useTelemetryStore((s) => s.setSessionWorkspacePath);
   const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
@@ -460,8 +455,6 @@ export function MainWorkspace() {
     pendingApproval,
     pendingApprovals,
     selectedModel,
-    plannerModel,
-    executorModel,
     thinkingLevel,
     workspacePath,
   } = activeSession;
@@ -648,17 +641,44 @@ export function MainWorkspace() {
     }
   };
 
-  const activeModelObj =
-    MODEL_CATALOG.find((m) => m.id === selectedModel) ?? MODEL_CATALOG[0];
-  const plannerShort =
-    PLANNER_MODELS.find((m) => m.id === plannerModel)?.shortName ?? 'Neon';
-  const executorShort =
-    EXECUTOR_MODELS.find((m) => m.id === executorModel)?.shortName ?? 'Hydrogen';
+  const activeModelObj: LiveModelEntry | undefined =
+    liveModels.find((m) => m.id === selectedModel) ?? liveModels[0];
+  const activeEfforts = activeModelObj?.effortOptions ?? [];
+  const activeEffortObj = activeEfforts.find((e) => e.value === thinkingLevel);
 
-  const modelButtonLabel =
-    selectedModel === 'orchestrator-auto'
-      ? `Orchestrator · ${plannerShort} → ${executorShort}`
-      : `${activeModelObj.shortName} · ${EFFORT_LABELS[thinkingLevel]}`;
+  const handleSelectModel = (model: LiveModelEntry) => {
+    setSessionModel(model.id, sessionId);
+    if (modelConfigId) {
+      liveAcpClient.setConfigOption(sessionId, modelConfigId, model.id);
+    } else {
+      const matchingEffort =
+        model.effortOptions.find((e) => e.value === thinkingLevel) ??
+        model.effortOptions[0];
+      liveAcpClient.setModel(
+        sessionId,
+        matchingEffort?.compositeModelId ?? model.id
+      );
+    }
+  };
+
+  const handleSelectEffort = (effortVal: string, compositeModelId?: string) => {
+    setSessionThinkingLevel(effortVal, sessionId);
+    if (effortConfigId) {
+      liveAcpClient.setConfigOption(sessionId, effortConfigId, effortVal);
+    } else if (compositeModelId) {
+      liveAcpClient.setModel(sessionId, compositeModelId);
+    }
+  };
+
+  const modelButtonLabel = !acpConfigLoaded
+    ? bridgeConnected
+      ? 'Loading models…'
+      : 'Offline'
+    : activeModelObj
+      ? activeEffortObj
+        ? `${activeModelObj.name} · ${activeEffortObj.label}`
+        : activeModelObj.name
+      : formatModelIdFallback(selectedModel);
 
   return (
     <section className="gm-chat-view" aria-label="Chat workspace">
@@ -892,87 +912,63 @@ export function MainWorkspace() {
 
                 {modelOpen && (
                   <div className="gm-popover gm-popover--up gm-popover--right gm-model-menu">
-                    <div className="gm-popover__title">
-                      Model Preference (local label)
-                    </div>
-                    {MODEL_CATALOG.map((m) => {
-                      const active = m.id === selectedModel;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={`gm-model-option ${
-                            active ? 'gm-model-option--selected' : ''
-                          }`}
-                          onClick={() => setSessionModel(m.id, sessionId)}
-                        >
-                          <div className="gm-model-option__top">
-                            <span className="gm-model-option__name">{m.name}</span>
-                            {active && <Check size={14} strokeWidth={1.75} />}
-                          </div>
-                          <span className="gm-model-option__desc">{m.description}</span>
-                        </button>
-                      );
-                    })}
+                    <div className="gm-popover__title">Model</div>
+                    {!acpConfigLoaded || liveModels.length === 0 ? (
+                      <div className="gm-model-empty">
+                        {bridgeConnected
+                          ? 'Connecting to agy acp…'
+                          : 'Waiting for local ACP bridge…'}
+                      </div>
+                    ) : (
+                      <div className="gm-model-list-scroll">
+                        {liveModels.map((m) => {
+                          const active = m.id === (activeModelObj?.id ?? selectedModel);
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className={`gm-model-option ${
+                                active ? 'gm-model-option--selected' : ''
+                              }`}
+                              onClick={() => handleSelectModel(m)}
+                            >
+                              <div className="gm-model-option__top">
+                                <span className="gm-model-option__name">{m.name}</span>
+                                {active && <Check size={14} strokeWidth={1.75} />}
+                              </div>
+                              {m.description && (
+                                <span className="gm-model-option__desc">{m.description}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                    {selectedModel === 'orchestrator-auto' && (
+                    {activeEfforts.length > 0 && (
                       <>
                         <div className="gm-popover__divider" />
-                        <div className="gm-popover__title">Routing</div>
-                        <div className="gm-popover-routing">
-                          <label className="gm-popover-routing__row">
-                            <span className="gm-popover-routing__label">Planner</span>
-                            <select
-                              className="gm-select-native"
-                              value={plannerModel}
-                              onChange={(e) =>
-                                setSessionPlannerModel(e.target.value, sessionId)
+                        <div className="gm-popover__title">Thinking effort</div>
+                        <div className="gm-effort-row">
+                          {activeEfforts.map((lvl) => (
+                            <button
+                              key={lvl.value}
+                              type="button"
+                              className={`gm-effort-btn ${
+                                thinkingLevel === lvl.value
+                                  ? 'gm-effort-btn--active'
+                                  : ''
+                              }`}
+                              onClick={() =>
+                                handleSelectEffort(lvl.value, lvl.compositeModelId)
                               }
                             >
-                              {PLANNER_MODELS.map((pm) => (
-                                <option key={pm.id} value={pm.id}>
-                                  {pm.name}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-
-                          <label className="gm-popover-routing__row">
-                            <span className="gm-popover-routing__label">Executor</span>
-                            <select
-                              className="gm-select-native"
-                              value={executorModel}
-                              onChange={(e) =>
-                                setSessionExecutorModel(e.target.value, sessionId)
-                              }
-                            >
-                              {EXECUTOR_MODELS.map((em) => (
-                                <option key={em.id} value={em.id}>
-                                  {em.name}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                              {lvl.label}
+                            </button>
+                          ))}
                         </div>
                       </>
                     )}
-
-                    <div className="gm-popover__divider" />
-                    <div className="gm-popover__title">Thinking effort</div>
-                    <div className="gm-effort-row">
-                      {(['low', 'medium', 'high'] as ThinkingLevel[]).map((lvl) => (
-                        <button
-                          key={lvl}
-                          type="button"
-                          className={`gm-effort-btn ${
-                            thinkingLevel === lvl ? 'gm-effort-btn--active' : ''
-                          }`}
-                          onClick={() => setSessionThinkingLevel(lvl, sessionId)}
-                        >
-                          {EFFORT_LABELS[lvl]}
-                        </button>
-                      ))}
-                    </div>
                   </div>
                 )}
               </div>

@@ -4,10 +4,49 @@ import { createJSONStorage, persist, type StateStorage } from 'zustand/middlewar
 export type AgentState = 'IDLE' | 'THINKING' | 'TOOL_ACTIVE' | 'APPROVAL_GATE';
 export type StepStatus = 'running' | 'done' | 'rejected';
 export type NavTab = 'chat' | 'models' | 'plugins' | 'usage' | 'settings';
-export type ThinkingLevel = 'low' | 'medium' | 'high';
+export type ThinkingLevel = string;
 export type ApprovalPolicy = 'always-ask' | 'auto-safe' | 'auto-all';
 export type InspectorTab = 'changes' | 'tasks' | 'activity';
 export type RunLogTag = 'THOUGHT' | 'TOOL' | 'DIFF' | 'GATE' | 'SYS';
+
+export interface AcpConfigOptionValue {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  type?: string;
+  currentValue?: string;
+  options?: AcpConfigOptionValue[];
+}
+
+export interface AcpAvailableModel {
+  modelId: string;
+  name: string;
+  description?: string;
+}
+
+export interface EffortOption {
+  value: string;
+  label: string;
+  compositeModelId?: string;
+}
+
+export interface LiveModelEntry {
+  id: string;
+  name: string;
+  description?: string;
+  effortOptions: EffortOption[];
+}
+
+export interface ContextWindowUsage {
+  used: number;
+  size: number;
+}
 
 export interface WorkerRow {
   id: string;
@@ -93,6 +132,7 @@ export interface ChatSession {
   pendingApprovals: PendingApproval[];
   runLog: RunLogEntry[];
   tokenUsage: TokenUsage;
+  contextWindow: ContextWindowUsage | null;
 }
 
 export interface ModelOption {
@@ -129,47 +169,156 @@ export interface McpServerItem {
   command: string;
 }
 
-export const MODEL_CATALOG: ModelOption[] = [
-  {
-    id: 'gemini-4-neon',
-    name: 'Gemini 4 Neon',
-    shortName: 'Neon',
-    badge: 'Thinking',
-    description: 'Deep multi-step reasoning, code architecture, and shader synthesis.',
-    contextWindow: '2M tokens',
-    latency: 'Balanced',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    name: 'Gemini 4 Hydrogen',
-    shortName: 'Hydrogen',
-    badge: 'Fast',
-    description: 'Ultra-low latency edits, rapid diffs, and instant workspace queries.',
-    contextWindow: '1M tokens',
-    latency: 'Instant',
-  },
-  {
-    id: 'orchestrator-auto',
-    name: 'Orchestrator',
-    shortName: 'Orchestrator',
-    badge: 'Auto',
-    description: 'Routes planning & decomposition to a Planner and parallel edits to an Executor.',
-    contextWindow: '2M tokens',
-    latency: 'Adaptive',
-  },
-];
+const EFFORT_SUFFIX_RE = /-(xhigh|high|medium|low)$/i;
+const EFFORT_NAME_RE = /\s*\((xhigh|extra|high|medium|low)\)\s*$/i;
 
-export const PLANNER_MODELS: RoutingModelOption[] = [
-  { id: 'gemini-4-neon', name: 'Gemini 4 Neon', shortName: 'Neon', note: 'Deep reasoning & architecture' },
-  { id: 'gemini-4-pro', name: 'Gemini 4 Pro', shortName: 'Pro', note: 'Max-context long-horizon plans' },
-  { id: 'claude-sonnet', name: 'Claude Sonnet', shortName: 'Sonnet', note: 'Nuanced refactoring & review' },
-];
+function formatEffortLabel(val: string): string {
+  const lower = val.toLowerCase();
+  if (lower === 'xhigh') return 'Extra';
+  if (lower === 'high') return 'High';
+  if (lower === 'medium') return 'Medium';
+  if (lower === 'low') return 'Low';
+  return val.charAt(0).toUpperCase() + val.slice(1);
+}
 
-export const EXECUTOR_MODELS: RoutingModelOption[] = [
-  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', shortName: 'Hydrogen', note: 'Ultra-fast diffs & worker swarms' },
-  { id: 'gemini-4-flash', name: 'Gemini 4 Flash', shortName: 'Flash', note: 'High-throughput parallel execution' },
-  { id: 'gemini-4-neon', name: 'Gemini 4 Neon', shortName: 'Neon', note: 'High-precision code edits' },
-];
+export function formatModelIdFallback(modelId: string): string {
+  if (!modelId) return 'Default';
+  return modelId
+    .split('-')
+    .map((p) => (p.length > 0 ? p[0].toUpperCase() + p.slice(1) : p))
+    .join(' ');
+}
+
+function parseSessionConfigToModels(payload: {
+  configOptions?: AcpConfigOption[];
+  models?: AcpAvailableModel[];
+  currentModelId?: string;
+}): {
+  liveModels: LiveModelEntry[];
+  modelConfigId: string | null;
+  effortConfigId: string | null;
+  effortOptions: EffortOption[];
+  currentModel: string | null;
+  currentEffort: string | null;
+} {
+  const configOptions = Array.isArray(payload.configOptions)
+    ? payload.configOptions
+    : [];
+  const availableModels = Array.isArray(payload.models) ? payload.models : [];
+
+  const modelCfg = configOptions.find(
+    (c) => c.category === 'model' || c.id === 'model'
+  );
+  const effortCfg = configOptions.find(
+    (c) =>
+      c.category === 'thought_level' ||
+      c.id === 'thought_level' ||
+      c.category === 'effort' ||
+      c.id === 'effort'
+  );
+
+  // Build per-base-model effort map from composite availableModels (if provided)
+  const compositeEffortsByBase = new Map<string, EffortOption[]>();
+  const compositeNamesByBase = new Map<string, string>();
+  for (const m of availableModels) {
+    const suffixMatch = EFFORT_SUFFIX_RE.exec(m.modelId);
+    if (suffixMatch) {
+      const effortVal = suffixMatch[1].toLowerCase();
+      const baseId = m.modelId.slice(0, -suffixMatch[0].length);
+      const baseName = m.name.replace(EFFORT_NAME_RE, '').trim() || baseId;
+      compositeNamesByBase.set(baseId, baseName);
+      const list = compositeEffortsByBase.get(baseId) ?? [];
+      if (!list.some((e) => e.value === effortVal)) {
+        list.push({
+          value: effortVal,
+          label: formatEffortLabel(effortVal),
+          compositeModelId: m.modelId,
+        });
+      }
+      compositeEffortsByBase.set(baseId, list);
+    }
+  }
+
+  const globalEfforts: EffortOption[] = (effortCfg?.options ?? []).map((opt) => ({
+    value: opt.value,
+    label: opt.name || formatEffortLabel(opt.value),
+  }));
+
+  let liveModels: LiveModelEntry[] = [];
+
+  if (modelCfg && Array.isArray(modelCfg.options) && modelCfg.options.length > 0) {
+    liveModels = modelCfg.options.map((opt) => {
+      const specificEfforts = compositeEffortsByBase.get(opt.value);
+      return {
+        id: opt.value,
+        name: opt.name || formatModelIdFallback(opt.value),
+        description: opt.description,
+        effortOptions:
+          specificEfforts && specificEfforts.length > 0
+            ? specificEfforts
+            : globalEfforts,
+      };
+    });
+  } else if (availableModels.length > 0) {
+    // Collapse effort-qualified composite model IDs cleanly into single model entries
+    const grouped = new Map<string, LiveModelEntry>();
+    for (const m of availableModels) {
+      const suffixMatch = EFFORT_SUFFIX_RE.exec(m.modelId);
+      if (suffixMatch) {
+        const effortVal = suffixMatch[1].toLowerCase();
+        const baseId = m.modelId.slice(0, -suffixMatch[0].length);
+        const existing = grouped.get(baseId);
+        const effOpt: EffortOption = {
+          value: effortVal,
+          label: formatEffortLabel(effortVal),
+          compositeModelId: m.modelId,
+        };
+        if (existing) {
+          if (!existing.effortOptions.some((e) => e.value === effortVal)) {
+            existing.effortOptions.push(effOpt);
+          }
+        } else {
+          grouped.set(baseId, {
+            id: baseId,
+            name: compositeNamesByBase.get(baseId) || m.name.replace(EFFORT_NAME_RE, '').trim(),
+            description: m.description,
+            effortOptions: [effOpt],
+          });
+        }
+      } else {
+        grouped.set(m.modelId, {
+          id: m.modelId,
+          name: m.name || formatModelIdFallback(m.modelId),
+          description: m.description,
+          effortOptions: [],
+        });
+      }
+    }
+    liveModels = Array.from(grouped.values());
+  }
+
+  let currentModel = modelCfg?.currentValue ?? null;
+  let currentEffort = effortCfg?.currentValue ?? null;
+
+  if (!currentModel && payload.currentModelId) {
+    const suffixMatch = EFFORT_SUFFIX_RE.exec(payload.currentModelId);
+    if (suffixMatch) {
+      currentModel = payload.currentModelId.slice(0, -suffixMatch[0].length);
+      if (!currentEffort) currentEffort = suffixMatch[1].toLowerCase();
+    } else {
+      currentModel = payload.currentModelId;
+    }
+  }
+
+  return {
+    liveModels,
+    modelConfigId: modelCfg?.id ?? null,
+    effortConfigId: effortCfg?.id ?? null,
+    effortOptions: globalEfforts,
+    currentModel,
+    currentEffort,
+  };
+}
 
 const INITIAL_EXTENSIONS: ExtensionPlugin[] = [
   {
@@ -375,10 +524,10 @@ const INITIAL_SESSIONS: ChatSession[] = [
     title: 'New chat',
     updatedAt: 'Just now',
     workspacePath: DEFAULT_PATH,
-    selectedModel: 'orchestrator-auto',
-    plannerModel: 'gemini-4-neon',
-    executorModel: 'gemini-4-hydrogen',
-    thinkingLevel: 'high',
+    selectedModel: '',
+    plannerModel: '',
+    executorModel: '',
+    thinkingLevel: '',
     swarmEnabled: true,
     agentState: 'IDLE',
     messages: [],
@@ -388,6 +537,7 @@ const INITIAL_SESSIONS: ChatSession[] = [
     pendingApprovals: [],
     runLog: [],
     tokenUsage: emptyUsage(),
+    contextWindow: null,
   },
 ];
 
@@ -402,6 +552,13 @@ export interface TelemetryState {
   authRequired: boolean;
   agyInstalled: boolean | null;
   agyVersion: string | null;
+
+  // Live ACP Model & Effort Catalog (ephemeral, populated from agy acp)
+  liveModels: LiveModelEntry[];
+  modelConfigId: string | null;
+  effortConfigId: string | null;
+  effortOptions: EffortOption[];
+  acpConfigLoaded: boolean;
 
   // Global Defaults & Settings
   userDisplayName: string;
@@ -428,6 +585,15 @@ export interface TelemetryState {
   setBridgeConnected: (connected: boolean) => void;
   setAuthRequired: (required: boolean) => void;
   setAgyStatus: (installed: boolean, version?: string) => void;
+  applySessionConfig: (
+    payload: {
+      configOptions?: AcpConfigOption[];
+      models?: AcpAvailableModel[];
+      currentModelId?: string;
+    },
+    sessionId?: string
+  ) => void;
+  setSessionContextWindow: (used: number, size: number, sessionId?: string) => void;
   setUserDisplayName: (name: string) => void;
   hydrateDefaultWorkspacePath: (path: string) => void;
   setDefaultWorkspacePath: (path: string) => void;
@@ -551,6 +717,7 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
       pendingApproval: null,
       pendingApprovals: [],
       messages,
+      contextWindow: sess.contextWindow ?? null,
       tokenUsage: {
         inputTokens: usage.inputTokens ?? 0,
         outputTokens: usage.outputTokens ?? 0,
@@ -589,6 +756,12 @@ export const useTelemetryStore = create<TelemetryState>()(
       agyInstalled: null,
       agyVersion: null,
 
+      liveModels: [],
+      modelConfigId: null,
+      effortConfigId: null,
+      effortOptions: [],
+      acpConfigLoaded: false,
+
       userDisplayName: '',
       defaultWorkspacePath: DEFAULT_PATH,
       recentPaths: [DEFAULT_PATH],
@@ -613,6 +786,40 @@ export const useTelemetryStore = create<TelemetryState>()(
         set((s) => (s.authRequired === authRequired ? s : { authRequired })),
       setAgyStatus: (agyInstalled, version) =>
         set({ agyInstalled, agyVersion: version ?? null }),
+      applySessionConfig: (payload, sessionId) =>
+        set((s) => {
+          const parsed = parseSessionConfigToModels(payload);
+          const targetId = sessionId ?? s.activeSessionId;
+          const nextLiveModels =
+            parsed.liveModels.length > 0 ? parsed.liveModels : s.liveModels;
+          const nextModelConfigId = parsed.modelConfigId ?? s.modelConfigId;
+          const nextEffortConfigId = parsed.effortConfigId ?? s.effortConfigId;
+          const nextEffortOptions =
+            parsed.effortOptions.length > 0 ? parsed.effortOptions : s.effortOptions;
+
+          return {
+            liveModels: nextLiveModels,
+            modelConfigId: nextModelConfigId,
+            effortConfigId: nextEffortConfigId,
+            effortOptions: nextEffortOptions,
+            acpConfigLoaded: nextLiveModels.length > 0 || s.acpConfigLoaded,
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              selectedModel: parsed.currentModel ?? sess.selectedModel,
+              thinkingLevel: parsed.currentEffort ?? sess.thinkingLevel,
+            })),
+          };
+        }),
+      setSessionContextWindow: (used, size, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              contextWindow: size > 0 ? { used, size } : sess.contextWindow,
+            })),
+          };
+        }),
       setUserDisplayName: (userDisplayName) => set({ userDisplayName }),
       hydrateDefaultWorkspacePath: (homePath) =>
         set((s) => {
@@ -700,10 +907,10 @@ export const useTelemetryStore = create<TelemetryState>()(
             title: chosenTitle,
             updatedAt: 'Just now',
             workspacePath: chosenPath,
-            selectedModel: 'gemini-4-neon',
-            plannerModel: 'gemini-4-neon',
-            executorModel: 'gemini-4-hydrogen',
-            thinkingLevel: 'medium',
+            selectedModel: s.liveModels[0]?.id ?? '',
+            plannerModel: '',
+            executorModel: '',
+            thinkingLevel: s.effortOptions[0]?.value ?? '',
             swarmEnabled: true,
             agentState: 'IDLE',
             messages: [],
@@ -713,6 +920,7 @@ export const useTelemetryStore = create<TelemetryState>()(
             pendingApprovals: [],
             runLog: [],
             tokenUsage: emptyUsage(),
+            contextWindow: null,
           };
           return {
             recentPaths,
@@ -744,10 +952,10 @@ export const useTelemetryStore = create<TelemetryState>()(
               title: 'New chat',
               updatedAt: 'Just now',
               workspacePath: s.defaultWorkspacePath,
-              selectedModel: 'gemini-4-neon',
-              plannerModel: 'gemini-4-neon',
-              executorModel: 'gemini-4-hydrogen',
-              thinkingLevel: 'medium',
+              selectedModel: s.liveModels[0]?.id ?? '',
+              plannerModel: '',
+              executorModel: '',
+              thinkingLevel: s.effortOptions[0]?.value ?? '',
               swarmEnabled: true,
               agentState: 'IDLE',
               messages: [],
@@ -757,6 +965,7 @@ export const useTelemetryStore = create<TelemetryState>()(
               pendingApprovals: [],
               runLog: [],
               tokenUsage: emptyUsage(),
+              contextWindow: null,
             };
             return {
               sessions: [fresh],
@@ -1134,7 +1343,8 @@ export const useTelemetryStore = create<TelemetryState>()(
           return {
             sessions: updateSessionById(s.sessions, targetId, (sess) => ({
               ...sess,
-              tokenUsage: {
+              contextWindow: sess.contextWindow ?? null,
+      tokenUsage: {
                 inputTokens: sess.tokenUsage.inputTokens + (delta.inputTokens ?? 0),
                 outputTokens: sess.tokenUsage.outputTokens + (delta.outputTokens ?? 0),
                 thinkingTokens:
@@ -1154,7 +1364,8 @@ export const useTelemetryStore = create<TelemetryState>()(
           return {
             sessions: updateSessionById(s.sessions, targetId, (sess) => ({
               ...sess,
-              tokenUsage: {
+              contextWindow: sess.contextWindow ?? null,
+      tokenUsage: {
                 ...sess.tokenUsage,
                 inputTokens: Math.max(
                   0,

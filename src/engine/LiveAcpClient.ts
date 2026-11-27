@@ -2,6 +2,8 @@ import { useEffect } from 'react';
 import {
   flushPersistedState,
   useTelemetryStore,
+  type AcpAvailableModel,
+  type AcpConfigOption,
   type ActiveDiff,
   type DiffLine,
 } from '../store/useTelemetryStore';
@@ -523,6 +525,29 @@ class LiveAcpClientManager {
     }
   }
 
+  setConfigOption(chatId: string, configId: string, value: string): void {
+    const store = useTelemetryStore.getState();
+    const sess = store.sessions.find((s) => s.id === chatId);
+    this.send({
+      type: 'set_config_option',
+      chatId,
+      cwd: sess?.workspacePath ?? store.defaultWorkspacePath,
+      configId,
+      value,
+    });
+  }
+
+  setModel(chatId: string, modelId: string): void {
+    const store = useTelemetryStore.getState();
+    const sess = store.sessions.find((s) => s.id === chatId);
+    this.send({
+      type: 'set_model',
+      chatId,
+      cwd: sess?.workspacePath ?? store.defaultWorkspacePath,
+      modelId,
+    });
+  }
+
   authenticate(chatId: string): void {
     const store = useTelemetryStore.getState();
     const sess = store.sessions.find((s) => s.id === chatId);
@@ -630,6 +655,25 @@ class LiveAcpClientManager {
 
     if (!chatId || !store.sessions.some((s) => s.id === chatId)) return;
 
+    if (type === 'session_config') {
+      store.applySessionConfig(
+        {
+          configOptions: Array.isArray(payload.configOptions)
+            ? (payload.configOptions as AcpConfigOption[])
+            : undefined,
+          models: Array.isArray(payload.models)
+            ? (payload.models as AcpAvailableModel[])
+            : undefined,
+          currentModelId:
+            typeof payload.currentModelId === 'string'
+              ? payload.currentModelId
+              : undefined,
+        },
+        chatId
+      );
+      return;
+    }
+
     if (type === 'bridge_log') {
       store.appendSessionRunLog('SYS', String(payload.message ?? ''), chatId);
       return;
@@ -654,12 +698,14 @@ class LiveAcpClientManager {
 
     if (type === 'process_exit') {
       this.flushAllDeltas();
+      const wasIdle = Boolean(payload.idle);
       const turn = this.activeTurns.get(chatId);
       const exitMsg = String(
         payload.message ??
           `agy acp exited unexpectedly (code=${String(payload.code ?? 'null')})`
       );
-      if (turn && !turn.hadError) {
+      // Silently clean up pre-warmed idle processes that died before any prompt
+      if (!wasIdle && turn && !turn.hadError) {
         turn.hadError = true;
         store.appendSessionMessage('error', exitMsg, chatId);
       }
@@ -775,6 +821,25 @@ class LiveAcpClientManager {
 
       if (update.usage && typeof update.usage === 'object') {
         this.applyReportedUsage(chatId, update.usage as Record<string, unknown>);
+      }
+
+      if (kind === 'config_option_update') {
+        const configOptions = Array.isArray(update.configOptions)
+          ? (update.configOptions as AcpConfigOption[])
+          : undefined;
+        if (configOptions) {
+          store.applySessionConfig({ configOptions }, chatId);
+        }
+        return;
+      }
+
+      if (kind === 'usage_update') {
+        const used = Number(update.used ?? 0);
+        const size = Number(update.size ?? 0);
+        if (size > 0) {
+          store.setSessionContextWindow(used, size, chatId);
+        }
+        return;
       }
 
       if (kind === 'agent_thought_chunk') {

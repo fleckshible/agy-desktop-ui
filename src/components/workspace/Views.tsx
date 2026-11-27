@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import {
   Activity,
-  ArrowRight,
   Box,
   Check,
   Clock,
+  Copy,
   Cpu,
   FolderOpen,
+  Info,
   Plus,
   Puzzle,
   RotateCcw,
@@ -16,15 +17,14 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  EXECUTOR_MODELS,
-  MODEL_CATALOG,
-  PLANNER_MODELS,
+  formatModelIdFallback,
   getActiveSession,
   getFolderBasename,
   useTelemetryStore,
   type ApprovalPolicy,
-  type ThinkingLevel,
+  type LiveModelEntry,
 } from '../../store/useTelemetryStore';
+import { liveAcpClient } from '../../engine/LiveAcpClient';
 
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -50,19 +50,41 @@ function formatDuration(ms: number): string {
 
 export function ModelsView() {
   const activeSession = useTelemetryStore(getActiveSession);
+  const liveModels = useTelemetryStore((s) => s.liveModels);
+  const modelConfigId = useTelemetryStore((s) => s.modelConfigId);
+  const effortConfigId = useTelemetryStore((s) => s.effortConfigId);
+  const acpConfigLoaded = useTelemetryStore((s) => s.acpConfigLoaded);
+  const bridgeConnected = useTelemetryStore((s) => s.bridgeConnected);
   const setSessionModel = useTelemetryStore((s) => s.setSessionModel);
-  const setSessionPlannerModel = useTelemetryStore((s) => s.setSessionPlannerModel);
-  const setSessionExecutorModel = useTelemetryStore((s) => s.setSessionExecutorModel);
   const setSessionThinkingLevel = useTelemetryStore((s) => s.setSessionThinkingLevel);
-  const toggleSessionSwarm = useTelemetryStore((s) => s.toggleSessionSwarm);
 
-  const isOrchestrator = activeSession.selectedModel === 'orchestrator-auto';
+  const activeModelObj =
+    liveModels.find((m) => m.id === activeSession.selectedModel) ?? liveModels[0];
+  const supportedEfforts = activeModelObj?.effortOptions ?? [];
 
-  const levels: Array<{ id: ThinkingLevel; label: string }> = [
-    { id: 'low', label: 'Low' },
-    { id: 'medium', label: 'Medium' },
-    { id: 'high', label: 'High' },
-  ];
+  const handleSelectModel = (model: LiveModelEntry) => {
+    setSessionModel(model.id, activeSession.id);
+    if (modelConfigId) {
+      liveAcpClient.setConfigOption(activeSession.id, modelConfigId, model.id);
+    } else {
+      const matchingEffort =
+        model.effortOptions.find((e) => e.value === activeSession.thinkingLevel) ??
+        model.effortOptions[0];
+      liveAcpClient.setModel(
+        activeSession.id,
+        matchingEffort?.compositeModelId ?? model.id
+      );
+    }
+  };
+
+  const handleSelectEffort = (effortVal: string, compositeModelId?: string) => {
+    setSessionThinkingLevel(effortVal, activeSession.id);
+    if (effortConfigId) {
+      liveAcpClient.setConfigOption(activeSession.id, effortConfigId, effortVal);
+    } else if (compositeModelId) {
+      liveAcpClient.setModel(activeSession.id, compositeModelId);
+    }
+  };
 
   return (
     <section className="gm-page">
@@ -70,162 +92,92 @@ export function ModelsView() {
         <div className="gm-page__header">
           <h1 className="gm-page__title">Models</h1>
           <p className="gm-page__subtitle">
-            Configured for <span className="gm-inline-strong">{activeSession.title}</span>{' '}
-            ({getFolderBasename(activeSession.workspacePath)})
+            Live models discovered from <code>agy acp</code> for{' '}
+            <span className="gm-inline-strong">{activeSession.title}</span> (
+            {getFolderBasename(activeSession.workspacePath)})
           </p>
         </div>
 
-        <div className="gm-card-grid">
-          {MODEL_CATALOG.map((model) => {
-            const active = model.id === activeSession.selectedModel;
-            return (
-              <button
-                key={model.id}
-                type="button"
-                className={`gm-select-card ${active ? 'gm-select-card--active' : ''}`}
-                onClick={() => setSessionModel(model.id)}
-              >
-                <div className="gm-select-card__top">
-                  <Cpu size={18} strokeWidth={1.75} className="gm-mono-icon" />
-                  <span className="gm-select-card__badge">{model.badge}</span>
-                  {active && (
-                    <Check size={16} strokeWidth={1.75} className="gm-select-card__check" />
-                  )}
-                </div>
-                <div className="gm-select-card__name">{model.name}</div>
-                <p className="gm-select-card__desc">{model.description}</p>
-                <div className="gm-select-card__meta font-mono">
-                  <span>{model.contextWindow}</span>
-                  <span>·</span>
-                  <span>{model.latency}</span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {isOrchestrator && (
+        {!acpConfigLoaded || liveModels.length === 0 ? (
           <div className="gm-settings-card">
-            <div className="gm-routing-card__head">
+            <div className="gm-settings-row">
               <div>
-                <div className="gm-settings-row__title">Orchestrator Routing</div>
+                <div className="gm-settings-row__title">
+                  {bridgeConnected ? 'Connecting to agy acp…' : 'ACP Bridge Offline'}
+                </div>
                 <div className="gm-settings-row__desc">
-                  Pair a Planner model for architecture with an Executor model for fast edits.
-                </div>
-              </div>
-              <span className="gm-routing-pill font-mono">
-                {PLANNER_MODELS.find((m) => m.id === activeSession.plannerModel)?.shortName ?? 'Neon'}
-                <ArrowRight size={12} strokeWidth={1.75} />
-                {EXECUTOR_MODELS.find((m) => m.id === activeSession.executorModel)?.shortName ?? 'Hydrogen'}
-              </span>
-            </div>
-
-            <div className="gm-routing-grid">
-              <div className="gm-routing-col">
-                <div className="gm-routing-col__label">Planner Model</div>
-                <div className="gm-routing-col__sub">
-                  Architecture, reasoning &amp; task decomposition
-                </div>
-                <div className="gm-routing-options">
-                  {PLANNER_MODELS.map((m) => {
-                    const selected = activeSession.plannerModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`gm-routing-opt ${
-                          selected ? 'gm-routing-opt--active' : ''
-                        }`}
-                        onClick={() => setSessionPlannerModel(m.id)}
-                      >
-                        <div className="gm-routing-opt__top">
-                          <span>{m.name}</span>
-                          {selected && <Check size={14} strokeWidth={1.75} />}
-                        </div>
-                        <span className="gm-routing-opt__note">{m.note}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="gm-routing-col">
-                <div className="gm-routing-col__label">Executor Model</div>
-                <div className="gm-routing-col__sub">
-                  Fast edits, diffs &amp; parallel worker tasks
-                </div>
-                <div className="gm-routing-options">
-                  {EXECUTOR_MODELS.map((m) => {
-                    const selected = activeSession.executorModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`gm-routing-opt ${
-                          selected ? 'gm-routing-opt--active' : ''
-                        }`}
-                        onClick={() => setSessionExecutorModel(m.id)}
-                      >
-                        <div className="gm-routing-opt__top">
-                          <span>{m.name}</span>
-                          {selected && <Check size={14} strokeWidth={1.75} />}
-                        </div>
-                        <span className="gm-routing-opt__note">{m.note}</span>
-                      </button>
-                    );
-                  })}
+                  Models and thinking-effort options load automatically once the local{' '}
+                  <code>agy acp</code> handshake completes.
                 </div>
               </div>
             </div>
           </div>
+        ) : (
+          <>
+            <div className="gm-card-grid">
+              {liveModels.map((model) => {
+                const active = model.id === (activeModelObj?.id ?? activeSession.selectedModel);
+                return (
+                  <button
+                    key={model.id}
+                    type="button"
+                    className={`gm-select-card ${active ? 'gm-select-card--active' : ''}`}
+                    onClick={() => handleSelectModel(model)}
+                  >
+                    <div className="gm-select-card__top">
+                      <Cpu size={18} strokeWidth={1.75} className="gm-mono-icon" />
+                      {active && (
+                        <Check size={16} strokeWidth={1.75} className="gm-select-card__check" />
+                      )}
+                    </div>
+                    <div className="gm-select-card__name">{model.name}</div>
+                    {model.description && (
+                      <p className="gm-select-card__desc">{model.description}</p>
+                    )}
+                    <div className="gm-select-card__meta font-mono">
+                      <span>{model.id}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {supportedEfforts.length > 0 && (
+              <div className="gm-settings-card">
+                <div className="gm-settings-row">
+                  <div>
+                    <div className="gm-settings-row__title">Thinking Effort</div>
+                    <div className="gm-settings-row__desc">
+                      Supported reasoning depth levels for{' '}
+                      <span className="gm-inline-strong">
+                        {activeModelObj?.name ?? 'current model'}
+                      </span>
+                      .
+                    </div>
+                  </div>
+                  <div className="gm-segmented">
+                    {supportedEfforts.map((lvl) => (
+                      <button
+                        key={lvl.value}
+                        type="button"
+                        className={`gm-segmented__btn ${
+                          activeSession.thinkingLevel === lvl.value
+                            ? 'gm-segmented__btn--active'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          handleSelectEffort(lvl.value, lvl.compositeModelId)
+                        }
+                      >
+                        {lvl.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
-
-        <div className="gm-settings-card">
-          <div className="gm-settings-row">
-            <div>
-              <div className="gm-settings-row__title">Thinking Budget</div>
-              <div className="gm-settings-row__desc">
-                Controls depth of internal planning before emitting edits or tool calls.
-              </div>
-            </div>
-            <div className="gm-segmented">
-              {levels.map((lvl) => (
-                <button
-                  key={lvl.id}
-                  type="button"
-                  className={`gm-segmented__btn ${
-                    activeSession.thinkingLevel === lvl.id
-                      ? 'gm-segmented__btn--active'
-                      : ''
-                  }`}
-                  onClick={() => setSessionThinkingLevel(lvl.id)}
-                >
-                  {lvl.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="gm-settings-divider" />
-
-          <div className="gm-settings-row">
-            <div>
-              <div className="gm-settings-row__title">Swarm Worker Mode</div>
-              <div className="gm-settings-row__desc">
-                Spawn parallel sub-agents for multi-file analysis and diff synthesis.
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={activeSession.swarmEnabled}
-              className={`gm-switch ${activeSession.swarmEnabled ? 'gm-switch--on' : ''}`}
-              onClick={() => toggleSessionSwarm()}
-            >
-              <span className="gm-switch__thumb" />
-            </button>
-          </div>
-        </div>
       </div>
     </section>
   );
@@ -436,8 +388,22 @@ export function PluginsView() {
 
 export function UsageView() {
   const sessions = useTelemetryStore((s) => s.sessions);
+  const liveModels = useTelemetryStore((s) => s.liveModels);
   const selectSession = useTelemetryStore((s) => s.selectSession);
   const resetUsageStats = useTelemetryStore((s) => s.resetUsageStats);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const handleCopyUsageCmd = () => {
+    void navigator.clipboard?.writeText('/usage');
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1500);
+  };
+
+  const resolveModelName = (modelId: string): string => {
+    if (!modelId) return 'Default';
+    const found = liveModels.find((m) => m.id === modelId);
+    return found?.name ?? formatModelIdFallback(modelId);
+  };
 
   const totals = sessions.reduce(
     (acc, sess) => {
@@ -465,24 +431,36 @@ export function UsageView() {
 
   const totalTokens = totals.input + totals.output + totals.thinking;
 
-  const modelShare = MODEL_CATALOG.map((model) => {
-    const matching = sessions.filter((s) => s.selectedModel === model.id);
-    const tokens = matching.reduce(
-      (acc, s) =>
-        acc +
-        s.tokenUsage.inputTokens +
-        s.tokenUsage.outputTokens +
-        s.tokenUsage.thinkingTokens,
-      0
-    );
-    const reqs = matching.reduce((acc, s) => acc + s.tokenUsage.requests, 0);
-    return {
-      ...model,
-      tokens,
-      reqs,
-      pct: totalTokens > 0 ? Math.round((tokens / totalTokens) * 100) : 0,
-    };
-  });
+  // Dynamic model breakdown built strictly from actual model IDs used across sessions
+  const modelMap = new Map<string, { id: string; name: string; tokens: number; reqs: number }>();
+  for (const sess of sessions) {
+    const id = sess.selectedModel || 'default';
+    const sessTokens =
+      sess.tokenUsage.inputTokens +
+      sess.tokenUsage.outputTokens +
+      sess.tokenUsage.thinkingTokens;
+    if (sessTokens === 0 && sess.tokenUsage.requests === 0) continue;
+    const prev = modelMap.get(id);
+    if (prev) {
+      prev.tokens += sessTokens;
+      prev.reqs += sess.tokenUsage.requests;
+    } else {
+      modelMap.set(id, {
+        id,
+        name: resolveModelName(id),
+        tokens: sessTokens,
+        reqs: sess.tokenUsage.requests,
+      });
+    }
+  }
+  const modelShare = Array.from(modelMap.values())
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((m) => ({
+      ...m,
+      pct: totalTokens > 0 ? Math.round((m.tokens / totalTokens) * 100) : 0,
+    }));
+
+  const contextSessions = sessions.filter((s) => s.contextWindow && s.contextWindow.size > 0);
 
   return (
     <section className="gm-page">
@@ -491,7 +469,7 @@ export function UsageView() {
           <div>
             <h1 className="gm-page__title">Usage</h1>
             <p className="gm-page__subtitle">
-              Real token counts, tool executions, active run time, and per-chat breakdown.
+              Real ACP session token telemetry, context window fill, and per-chat breakdown.
             </p>
           </div>
           <button
@@ -502,6 +480,38 @@ export function UsageView() {
           >
             <RotateCcw size={14} strokeWidth={1.75} />
             <span>Reset usage stats</span>
+          </button>
+        </div>
+
+        {/* Quiet, honest Account Plan Quota note */}
+        <div className="gm-quota-note-card">
+          <div className="gm-quota-note-card__left">
+            <Info size={16} strokeWidth={1.75} className="gm-mono-icon" />
+            <div>
+              <div className="gm-settings-row__title">Account Plan Quota</div>
+              <div className="gm-settings-row__desc">
+                <code>agy acp</code> does not yet expose account-level plan limits over ACP.
+                Run <code>/usage</code> inside the official <code>agy</code> CLI to view your plan quota.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="gm-neutral-btn font-mono"
+            onClick={handleCopyUsageCmd}
+            title="Copy /usage command"
+          >
+            {copiedCmd ? (
+              <>
+                <Check size={14} strokeWidth={1.75} />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy size={14} strokeWidth={1.75} />
+                <span>/usage</span>
+              </>
+            )}
           </button>
         </div>
 
@@ -555,26 +565,60 @@ export function UsageView() {
           </div>
         </div>
 
+        {contextSessions.length > 0 && (
+          <div className="gm-settings-card">
+            <div className="gm-settings-row__title">Context Window Fill</div>
+            <div className="gm-breakdown-list">
+              {contextSessions.map((sess) => {
+                const cw = sess.contextWindow!;
+                const pct = Math.min(100, Math.round((cw.used / cw.size) * 100));
+                return (
+                  <div key={sess.id} className="gm-breakdown-row">
+                    <div className="gm-breakdown-row__head">
+                      <span className="gm-breakdown-row__name">{sess.title}</span>
+                      <span className="gm-breakdown-row__meta font-mono">
+                        {formatTokens(cw.used)} / {formatTokens(cw.size)} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="gm-breakdown-track">
+                      <div
+                        className="gm-breakdown-fill"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="gm-settings-card">
           <div className="gm-settings-row__title">Model Breakdown</div>
-          <div className="gm-breakdown-list">
-            {modelShare.map((item) => (
-              <div key={item.id} className="gm-breakdown-row">
-                <div className="gm-breakdown-row__head">
-                  <span className="gm-breakdown-row__name">{item.name}</span>
-                  <span className="gm-breakdown-row__meta font-mono">
-                    {formatTokens(item.tokens)} · {item.reqs} turns ({item.pct}%)
-                  </span>
+          {modelShare.length === 0 ? (
+            <div className="gm-settings-row__desc" style={{ marginTop: 8 }}>
+              No model usage recorded yet. Send a prompt to begin tracking.
+            </div>
+          ) : (
+            <div className="gm-breakdown-list">
+              {modelShare.map((item) => (
+                <div key={item.id} className="gm-breakdown-row">
+                  <div className="gm-breakdown-row__head">
+                    <span className="gm-breakdown-row__name">{item.name}</span>
+                    <span className="gm-breakdown-row__meta font-mono">
+                      {formatTokens(item.tokens)} · {item.reqs} turns ({item.pct}%)
+                    </span>
+                  </div>
+                  <div className="gm-breakdown-track">
+                    <div
+                      className="gm-breakdown-fill"
+                      style={{ width: `${item.pct}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="gm-breakdown-track">
-                  <div
-                    className="gm-breakdown-fill"
-                    style={{ width: `${item.pct}%` }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="gm-settings-card gm-table-card">
@@ -593,16 +637,21 @@ export function UsageView() {
                   <th>Turns</th>
                   <th>Tools</th>
                   <th>Tokens</th>
+                  <th>Context</th>
                   <th>Time</th>
                 </tr>
               </thead>
               <tbody>
                 {sessions.map((sess) => {
-                  const mod = MODEL_CATALOG.find((m) => m.id === sess.selectedModel);
                   const sessTotal =
                     sess.tokenUsage.inputTokens +
                     sess.tokenUsage.outputTokens +
                     sess.tokenUsage.thinkingTokens;
+                  const cw = sess.contextWindow;
+                  const cwLabel =
+                    cw && cw.size > 0
+                      ? `${Math.min(100, Math.round((cw.used / cw.size) * 100))}%`
+                      : '—';
                   return (
                     <tr
                       key={sess.id}
@@ -620,10 +669,11 @@ export function UsageView() {
                       <td className="font-mono gm-td-muted">
                         {getFolderBasename(sess.workspacePath)}
                       </td>
-                      <td>{mod?.shortName ?? sess.selectedModel}</td>
+                      <td>{resolveModelName(sess.selectedModel)}</td>
                       <td className="font-mono">{sess.tokenUsage.requests}</td>
                       <td className="font-mono">{sess.tokenUsage.toolCalls}</td>
                       <td className="font-mono">{formatTokens(sessTotal)}</td>
+                      <td className="font-mono">{cwLabel}</td>
                       <td className="font-mono">
                         {formatDuration(sess.tokenUsage.activeTimeMs)}
                       </td>

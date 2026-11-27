@@ -261,6 +261,8 @@ class AgySessionProcess {
   private pendingPermissions = new Map<string, PermissionOption[]>();
   private recentStderr: string[] = [];
   private cancelKillTimer: NodeJS.Timeout | null = null;
+  private hasActivePrompt = false;
+  private promptReceivedOutput = false;
   private broadcast: (payload: Record<string, unknown>) => void;
 
   constructor(
@@ -373,6 +375,33 @@ class AgySessionProcess {
         });
 
     this.proc = proc;
+    let didEmitExit = false;
+
+    const emitSingleExit = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      errPrefix?: string
+    ) => {
+      if (didEmitExit) return;
+      didEmitExit = true;
+      const tailLines = this.recentStderr.slice(-5);
+      const base =
+        errPrefix ??
+        `agy acp exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
+      const detail =
+        tailLines.length > 0 ? `${base}\n${tailLines.join('\n')}` : base;
+      const wasIdle = !this.hasActivePrompt;
+      this.logLifecycle(base);
+      this.broadcast({
+        type: 'process_exit',
+        chatId: this.chatId,
+        code,
+        signal,
+        idle: wasIdle,
+        message: detail,
+      });
+      this.cleanup(detail);
+    };
 
     // Prevent EPIPE on stdin from crashing the Electron main process
     proc.stdin.on('error', (err) => {
@@ -386,23 +415,11 @@ class AgySessionProcess {
         chatId: this.chatId,
         message: msg,
       });
-      this.cleanup(msg);
+      emitSingleExit(null, null, msg);
     });
 
     proc.on('exit', (code, signal) => {
-      const lastErr = this.recentStderr[this.recentStderr.length - 1];
-      const detail = lastErr
-        ? `agy acp exited (code=${code ?? 'null'}, signal=${signal ?? 'none'}): ${lastErr}`
-        : `agy acp exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
-      this.logLifecycle(detail);
-      this.broadcast({
-        type: 'process_exit',
-        chatId: this.chatId,
-        code,
-        signal,
-        message: detail,
-      });
-      this.cleanup(detail);
+      emitSingleExit(code, signal);
     });
 
     this.stdoutRl = createInterface({ input: proc.stdout });
@@ -473,7 +490,11 @@ class AgySessionProcess {
         mcpServers: formattedMcps,
       },
       30_000
-    )) as { sessionId?: string } | null;
+    )) as {
+      sessionId?: string;
+      configOptions?: unknown[];
+      models?: { availableModels?: unknown[]; currentModelId?: string };
+    } | null;
 
     if (!sessionResult?.sessionId) {
       throw new Error('ACP session/new succeeded without returning a sessionId');
@@ -481,6 +502,17 @@ class AgySessionProcess {
 
     this.acpSessionId = sessionResult.sessionId;
     this.logLifecycle(`session/new ok (${this.acpSessionId.slice(0, 8)})`);
+
+    // Broadcast live model & config options discovered from agy acp
+    this.broadcast({
+      type: 'session_config',
+      chatId: this.chatId,
+      configOptions: Array.isArray(sessionResult.configOptions)
+        ? sessionResult.configOptions
+        : undefined,
+      models: sessionResult.models?.availableModels,
+      currentModelId: sessionResult.models?.currentModelId,
+    });
   }
 
   private handleRpcMessage(msg: RpcMessage): void {
@@ -511,6 +543,9 @@ class AgySessionProcess {
     }
 
     if (msg.method === 'session/update') {
+      if (this.hasActivePrompt) {
+        this.promptReceivedOutput = true;
+      }
       this.broadcast({
         type: 'session/update',
         chatId: this.chatId,
@@ -590,6 +625,8 @@ class AgySessionProcess {
       clearTimeout(this.cancelKillTimer);
       this.cancelKillTimer = null;
     }
+    this.hasActivePrompt = true;
+    this.promptReceivedOutput = false;
     this.logLifecycle(`prompt sent (${text.length} chars)`);
     try {
       return await this.sendRequest('session/prompt', {
@@ -597,11 +634,59 @@ class AgySessionProcess {
         prompt: [{ type: 'text', text }],
       });
     } finally {
+      this.hasActivePrompt = false;
       if (this.cancelKillTimer) {
         clearTimeout(this.cancelKillTimer);
         this.cancelKillTimer = null;
       }
     }
+  }
+
+  didReceivePromptOutput(): boolean {
+    return this.promptReceivedOutput;
+  }
+
+  async setConfigOption(configId: string, value: string): Promise<void> {
+    if (!this.acpSessionId) {
+      throw new Error('ACP session is not initialized');
+    }
+    const res = (await this.sendRequest(
+      'session/set_config_option',
+      {
+        sessionId: this.acpSessionId,
+        configId,
+        value,
+      },
+      15_000
+    )) as { configOptions?: unknown[] } | null;
+    this.logLifecycle(`config ${configId} -> ${value}`);
+    if (res && Array.isArray(res.configOptions)) {
+      this.broadcast({
+        type: 'session_config',
+        chatId: this.chatId,
+        configOptions: res.configOptions,
+      });
+    }
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    if (!this.acpSessionId) {
+      throw new Error('ACP session is not initialized');
+    }
+    await this.sendRequest(
+      'session/set_model',
+      {
+        sessionId: this.acpSessionId,
+        modelId,
+      },
+      15_000
+    );
+    this.logLifecycle(`model -> ${modelId}`);
+    this.broadcast({
+      type: 'session_config',
+      chatId: this.chatId,
+      currentModelId: modelId,
+    });
   }
 
   cancelTurn(): void {
@@ -891,6 +976,7 @@ function createBridgeServer(
               : [];
 
             let proc = sessions.get(chatId);
+            const wasExisting = Boolean(proc);
             if (!proc) {
               proc = new AgySessionProcess(chatId, cwd, broadcast);
               sessions.set(chatId, proc);
@@ -898,7 +984,26 @@ function createBridgeServer(
 
             try {
               await proc.ensureStarted(cwd, mcpServers);
-              const promptResult = await proc.sendPrompt(text);
+              let promptResult: unknown;
+              try {
+                promptResult = await proc.sendPrompt(text);
+              } catch (firstErr) {
+                // Auto-recover once if a stale/pre-warmed process died with 0 output received
+                if (wasExisting && !proc.didReceivePromptOutput()) {
+                  broadcast({
+                    type: 'bridge_log',
+                    chatId,
+                    message: 'stale session exited with 0 output; respawning fresh agy acp and retrying once',
+                  });
+                  proc.kill();
+                  proc = new AgySessionProcess(chatId, cwd, broadcast);
+                  sessions.set(chatId, proc);
+                  await proc.ensureStarted(cwd, mcpServers);
+                  promptResult = await proc.sendPrompt(text);
+                } else {
+                  throw firstErr;
+                }
+              }
               const usage =
                 promptResult && typeof promptResult === 'object'
                   ? (promptResult as Record<string, unknown>).usage
@@ -917,6 +1022,49 @@ function createBridgeServer(
                 message: errMsg,
               });
               broadcast({ type: 'prompt_done', chatId, failed: true });
+            }
+          } else if (type === 'set_config_option') {
+            const configId = String(msg.configId ?? '');
+            const value = String(msg.value ?? '');
+            const cwd = String(msg.cwd ?? '');
+            if (!configId || !value) return;
+            let proc = sessions.get(chatId);
+            if (!proc && cwd) {
+              proc = new AgySessionProcess(chatId, cwd, broadcast);
+              sessions.set(chatId, proc);
+            }
+            if (proc) {
+              try {
+                if (cwd) await proc.ensureStarted(cwd, []);
+                await proc.setConfigOption(configId, value);
+              } catch (err) {
+                broadcast({
+                  type: 'bridge_log',
+                  chatId,
+                  message: `set_config_option failed: ${err instanceof Error ? err.message : String(err)}`,
+                });
+              }
+            }
+          } else if (type === 'set_model') {
+            const modelId = String(msg.modelId ?? '');
+            const cwd = String(msg.cwd ?? '');
+            if (!modelId) return;
+            let proc = sessions.get(chatId);
+            if (!proc && cwd) {
+              proc = new AgySessionProcess(chatId, cwd, broadcast);
+              sessions.set(chatId, proc);
+            }
+            if (proc) {
+              try {
+                if (cwd) await proc.ensureStarted(cwd, []);
+                await proc.setModel(modelId);
+              } catch (err) {
+                broadcast({
+                  type: 'bridge_log',
+                  chatId,
+                  message: `set_model failed: ${err instanceof Error ? err.message : String(err)}`,
+                });
+              }
             }
           } else if (type === 'permission_reply') {
             const proc = sessions.get(chatId);
