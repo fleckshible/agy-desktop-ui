@@ -1,5 +1,10 @@
 import { useEffect } from 'react';
-import { useTelemetryStore } from '../store/useTelemetryStore';
+import {
+  flushPersistedState,
+  useTelemetryStore,
+  type ActiveDiff,
+  type DiffLine,
+} from '../store/useTelemetryStore';
 
 const DEFAULT_BRIDGE_PORT = 4317;
 const PLACEHOLDER_PATH = '/workspace/project';
@@ -36,16 +41,140 @@ function isSafeAutoToolKind(kind: string, title: string): boolean {
   );
 }
 
+function extractOutputTail(update: Record<string, unknown>): string | undefined {
+  const rawOutput = update.rawOutput;
+  if (typeof rawOutput === 'string' && rawOutput.trim()) {
+    return rawOutput.trim().split(/\r?\n/).slice(-4).join('\n').slice(-320);
+  }
+  if (rawOutput && typeof rawOutput === 'object') {
+    const obj = rawOutput as Record<string, unknown>;
+    const text = obj.output ?? obj.stdout ?? obj.text ?? obj.message;
+    if (typeof text === 'string' && text.trim()) {
+      return text.trim().split(/\r?\n/).slice(-4).join('\n').slice(-320);
+    }
+  }
+  const content = update.content;
+  if (Array.isArray(content)) {
+    const texts = content
+      .map((item) => {
+        if (!item || typeof item !== 'object') return '';
+        const c = (item as Record<string, unknown>).content as
+          | Record<string, unknown>
+          | undefined;
+        return typeof c?.text === 'string'
+          ? c.text
+          : typeof (item as Record<string, unknown>).text === 'string'
+            ? String((item as Record<string, unknown>).text)
+            : '';
+      })
+      .filter(Boolean);
+    if (texts.length > 0) {
+      return texts.join('\n').trim().split(/\r?\n/).slice(-4).join('\n').slice(-320);
+    }
+  }
+  return undefined;
+}
+
+function extractDiffFromToolCall(update: Record<string, unknown>): ActiveDiff | null {
+  const kind = String(update.kind ?? '').toLowerCase();
+  const title = String(update.title ?? update.name ?? '');
+  const rawInput = update.rawInput as Record<string, unknown> | undefined;
+
+  // Check ACP content array for diff items ({ type: 'diff', path, oldText, newText })
+  const content = update.content;
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.type === 'diff' && typeof rec.path === 'string') {
+        const oldLines = typeof rec.oldText === 'string' ? rec.oldText.split(/\r?\n/) : [];
+        const newLines = typeof rec.newText === 'string' ? rec.newText.split(/\r?\n/) : [];
+        const lines: DiffLine[] = [
+          ...oldLines.slice(0, 30).map((l, i) => ({
+            lineNum: i + 1,
+            type: 'remove' as const,
+            content: l,
+          })),
+          ...newLines.slice(0, 30).map((l, i) => ({
+            lineNum: i + 1,
+            type: 'add' as const,
+            content: l,
+          })),
+        ];
+        return {
+          filePath: rec.path,
+          additions: newLines.length,
+          deletions: oldLines.length,
+          lines,
+        };
+      }
+    }
+  }
+
+  // Fallback: inspect rawInput for file edit/write tool calls
+  if (
+    rawInput &&
+    (kind.includes('edit') ||
+      kind.includes('write') ||
+      title.toLowerCase().includes('edit') ||
+      title.toLowerCase().includes('write'))
+  ) {
+    const filePath = String(
+      rawInput.Path ?? rawInput.path ?? rawInput.filePath ?? rawInput.TargetFile ?? ''
+    );
+    if (!filePath) return null;
+    const oldText = String(rawInput.Target ?? rawInput.oldText ?? rawInput.old_string ?? '');
+    const newText = String(
+      rawInput.Replacement ?? rawInput.Content ?? rawInput.newText ?? rawInput.new_string ?? ''
+    );
+    if (!oldText && !newText) return null;
+    const oldLines = oldText ? oldText.split(/\r?\n/) : [];
+    const newLines = newText ? newText.split(/\r?\n/) : [];
+    const lines: DiffLine[] = [
+      ...oldLines.slice(0, 25).map((l, i) => ({
+        lineNum: i + 1,
+        type: 'remove' as const,
+        content: l,
+      })),
+      ...newLines.slice(0, 25).map((l, i) => ({
+        lineNum: i + 1,
+        type: 'add' as const,
+        content: l,
+      })),
+    ];
+    return {
+      filePath,
+      additions: newLines.length,
+      deletions: oldLines.length,
+      lines,
+    };
+  }
+
+  return null;
+}
+
+interface PendingTurnState {
+  startedAt: number;
+  lastTickAt: number;
+  inputTokens: number;
+  estimatedInputAdded: number;
+  estimatedOutputAdded: number;
+  estimatedThinkingAdded: number;
+  accepted: boolean;
+  reportedUsage: boolean;
+  hadError: boolean;
+}
+
 class LiveAcpClientManager {
   private ws: WebSocket | null = null;
   private bridgeUrl = `ws://127.0.0.1:${DEFAULT_BRIDGE_PORT}`;
   private reconnectTimer: number | null = null;
+  private activeTimeTimer: number | null = null;
   private reconnectAttempts = 0;
-  private activePermissionRpc = new Map<string, number | string>();
+  private pendingPermissionRpcs = new Map<string, Array<number | string>>();
   private streamingMsgIds = new Map<string, boolean>();
   private activeThoughtStepIds = new Map<string, string>();
-  private turnStartTimes = new Map<string, number>();
-  private turnReportedUsage = new Set<string>();
+  private activeTurns = new Map<string, PendingTurnState>();
   private started = false;
 
   // rAF-batched streaming delta buffers
@@ -56,15 +185,39 @@ class LiveAcpClientManager {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.startActiveTimeTicker();
+    window.addEventListener('beforeunload', this.handleBeforeUnload);
     void this.resolveBridgeUrlAndConnect();
   }
 
+  private handleBeforeUnload = (): void => {
+    flushPersistedState();
+  };
+
+  private startActiveTimeTicker(): void {
+    if (this.activeTimeTimer !== null) return;
+    this.activeTimeTimer = window.setInterval(() => {
+      if (this.activeTurns.size === 0) return;
+      const now = Date.now();
+      const store = useTelemetryStore.getState();
+      for (const [chatId, turn] of this.activeTurns.entries()) {
+        if (!turn.accepted) continue;
+        const delta = now - turn.lastTickAt;
+        if (delta > 0) {
+          turn.lastTickAt = now;
+          store.addSessionTokens({ activeTimeMs: delta }, chatId);
+        }
+      }
+    }, 1000);
+  }
+
   private async resolveBridgeUrlAndConnect(): Promise<void> {
-    if (window.electronAPI?.getBridgePort) {
+    if (window.electronAPI?.getBridgeConfig) {
       try {
-        const port = await window.electronAPI.getBridgePort();
-        if (typeof port === 'number' && port > 0) {
-          this.bridgeUrl = `ws://127.0.0.1:${port}`;
+        const cfg = await window.electronAPI.getBridgeConfig();
+        if (typeof cfg.port === 'number' && cfg.port > 0) {
+          const tokenParam = cfg.token ? `/?token=${encodeURIComponent(cfg.token)}` : '';
+          this.bridgeUrl = `ws://127.0.0.1:${cfg.port}${tokenParam}`;
         }
       } catch {
         // fallback to default port
@@ -76,6 +229,12 @@ class LiveAcpClientManager {
   stop(): void {
     this.started = false;
     this.flushAllDeltas();
+    flushPersistedState();
+    window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    if (this.activeTimeTimer !== null) {
+      window.clearInterval(this.activeTimeTimer);
+      this.activeTimeTimer = null;
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -87,6 +246,15 @@ class LiveAcpClientManager {
     useTelemetryStore.getState().setBridgeConnected(false);
   }
 
+  private clearAllTransientMaps(): void {
+    this.pendingMsgChunks.clear();
+    this.pendingThoughtChunks.clear();
+    this.streamingMsgIds.clear();
+    this.activeThoughtStepIds.clear();
+    this.pendingPermissionRpcs.clear();
+    this.activeTurns.clear();
+  }
+
   private connect(): void {
     if (!this.started) return;
     try {
@@ -96,7 +264,6 @@ class LiveAcpClientManager {
       ws.onopen = () => {
         this.reconnectAttempts = 0;
         useTelemetryStore.getState().setBridgeConnected(true);
-        // Pre-warm active session in the background
         const activeId = useTelemetryStore.getState().activeSessionId;
         this.warmupChat(activeId);
       };
@@ -113,6 +280,17 @@ class LiveAcpClientManager {
       ws.onclose = () => {
         this.ws = null;
         useTelemetryStore.getState().setBridgeConnected(false);
+        this.flushAllDeltas();
+        const store = useTelemetryStore.getState();
+        for (const [chatId] of this.activeTurns.entries()) {
+          store.appendSessionMessage(
+            'error',
+            'Bridge connection closed unexpectedly while running.',
+            chatId
+          );
+          store.forceResetSession(chatId);
+        }
+        this.clearAllTransientMaps();
         this.scheduleReconnect();
       };
 
@@ -166,11 +344,11 @@ class LiveAcpClientManager {
       for (const [chatId, entry] of this.pendingThoughtChunks.entries()) {
         if (!entry.text) continue;
         store.appendSessionThoughtChunk(entry.stepId, entry.text, chatId);
-        if (!this.turnReportedUsage.has(chatId)) {
-          store.addSessionTokens(
-            { thinkingTokens: estimateTokens(entry.text) },
-            chatId
-          );
+        const turn = this.activeTurns.get(chatId);
+        if (turn && !turn.reportedUsage) {
+          const est = estimateTokens(entry.text);
+          turn.estimatedThinkingAdded += est;
+          store.addSessionTokens({ thinkingTokens: est }, chatId);
         }
       }
       this.pendingThoughtChunks.clear();
@@ -185,12 +363,59 @@ class LiveAcpClientManager {
         } else {
           store.appendToLastAssistantMessage(text, chatId);
         }
-        if (!this.turnReportedUsage.has(chatId)) {
-          store.addSessionTokens({ outputTokens: estimateTokens(text) }, chatId);
+        const turn = this.activeTurns.get(chatId);
+        if (turn && !turn.reportedUsage) {
+          const est = estimateTokens(text);
+          turn.estimatedOutputAdded += est;
+          store.addSessionTokens({ outputTokens: est }, chatId);
         }
       }
       this.pendingMsgChunks.clear();
     }
+  }
+
+  private markTurnAccepted(chatId: string): void {
+    const turn = this.activeTurns.get(chatId);
+    if (!turn || turn.accepted) return;
+    turn.accepted = true;
+    const now = Date.now();
+    turn.lastTickAt = now;
+    turn.estimatedInputAdded = turn.inputTokens;
+    const initialElapsed = Math.max(0, now - turn.startedAt);
+    useTelemetryStore.getState().addSessionTokens(
+      {
+        requests: 1,
+        inputTokens: turn.inputTokens,
+        activeTimeMs: initialElapsed,
+      },
+      chatId
+    );
+  }
+
+  private finalizeTurn(chatId: string, succeeded: boolean): void {
+    const turn = this.activeTurns.get(chatId);
+    if (!turn) return;
+    this.activeTurns.delete(chatId);
+
+    const store = useTelemetryStore.getState();
+    const now = Date.now();
+
+    if (succeeded && !turn.accepted) {
+      store.addSessionTokens(
+        {
+          requests: 1,
+          inputTokens: turn.inputTokens,
+          activeTimeMs: Math.max(0, now - turn.startedAt),
+        },
+        chatId
+      );
+    } else if (turn.accepted) {
+      const remaining = Math.max(0, now - turn.lastTickAt);
+      if (remaining > 0) {
+        store.addSessionTokens({ activeTimeMs: remaining }, chatId);
+      }
+    }
+    flushPersistedState();
   }
 
   warmupChat(chatId: string): void {
@@ -216,6 +441,7 @@ class LiveAcpClientManager {
     const store = useTelemetryStore.getState();
     const sess = store.sessions.find((s) => s.id === chatId);
     if (!sess) return false;
+    if (sess.agentState !== 'IDLE') return false;
 
     const enabledMcps = store.mcpServers
       .filter((m) => m.enabled)
@@ -223,17 +449,25 @@ class LiveAcpClientManager {
 
     this.streamingMsgIds.delete(chatId);
     this.activeThoughtStepIds.delete(chatId);
-    this.turnReportedUsage.delete(chatId);
-    this.turnStartTimes.set(chatId, Date.now());
+    this.pendingPermissionRpcs.delete(chatId);
 
-    store.setSessionPendingApproval(null, chatId);
+    const now = Date.now();
+    this.activeTurns.set(chatId, {
+      startedAt: now,
+      lastTickAt: now,
+      inputTokens: estimateTokens(text),
+      estimatedInputAdded: 0,
+      estimatedOutputAdded: 0,
+      estimatedThinkingAdded: 0,
+      accepted: false,
+      reportedUsage: false,
+      hadError: false,
+    });
+
+    store.clearSessionApprovals(chatId);
     store.appendSessionMessage('user', text, chatId);
     store.setSessionAgentState('THINKING', chatId);
     store.appendSessionRunLog('SYS', `> ${text}`, chatId);
-    store.addSessionTokens(
-      { requests: 1, inputTokens: estimateTokens(text) },
-      chatId
-    );
 
     const ok = this.send({
       type: 'prompt',
@@ -244,34 +478,29 @@ class LiveAcpClientManager {
     });
 
     if (!ok) {
-      this.turnStartTimes.delete(chatId);
+      this.activeTurns.delete(chatId);
+      const errText = window.electronAPI
+        ? 'Live ACP bridge is not connected. Verify `agy` CLI is installed on PATH and retry.'
+        : 'Live ACP bridge is not connected. Start it with `npm run dev:live` and retry.';
+      store.appendSessionRunLog('SYS', errText, chatId);
+      store.appendSessionMessage('error', errText, chatId);
       store.forceResetSession(chatId);
-      const hint = window.electronAPI
-        ? 'Embedded ACP bridge is reconnecting — check that `agy` CLI is installed on PATH.'
-        : 'Live ACP bridge offline — start it with `npm run dev:live`.';
-      store.appendSessionRunLog('SYS', hint, chatId);
-      store.appendSessionMessage(
-        'assistant',
-        `Live ACP bridge (\`${this.bridgeUrl}\`) is not connected. ${
-          window.electronAPI
-            ? 'Verify `agy` CLI is installed on `PATH` and try again.'
-            : 'Start the local bridge with `npm run dev:live` and try again.'
-        }`,
-        chatId
-      );
     }
     return ok;
   }
 
   replyPermission(chatId: string, decision: 'approved' | 'rejected'): void {
     const store = useTelemetryStore.getState();
-    const rpcId = this.activePermissionRpc.get(chatId);
+    const queue = this.pendingPermissionRpcs.get(chatId);
+    const rpcId = queue?.shift();
+    if (queue && queue.length === 0) {
+      this.pendingPermissionRpcs.delete(chatId);
+    }
 
-    // Immediately transition UI out of APPROVAL_GATE so chat never freezes
+    // Immediately shift UI approval queue and resume active state
     store.resolveSessionApproval(decision, chatId);
 
     if (rpcId !== undefined) {
-      this.activePermissionRpc.delete(chatId);
       const sent = this.send({
         type: 'permission_reply',
         chatId,
@@ -279,19 +508,17 @@ class LiveAcpClientManager {
         decision: decision === 'approved' ? 'approve' : 'reject',
       });
       if (!sent) {
-        store.appendSessionRunLog(
-          'SYS',
-          'Bridge disconnected while sending permission reply — resetting session to IDLE.',
-          chatId
-        );
+        const msg =
+          'Bridge disconnected while sending permission reply — session reset to IDLE.';
+        store.appendSessionRunLog('SYS', msg, chatId);
+        store.appendSessionMessage('error', msg, chatId);
+        this.finalizeTurn(chatId, false);
         store.forceResetSession(chatId);
       }
     } else {
-      store.appendSessionRunLog(
-        'SYS',
-        'No pending ACP permission RPC ID found — resetting session to IDLE.',
-        chatId
-      );
+      const msg = 'No pending ACP permission request found — session reset to IDLE.';
+      store.appendSessionRunLog('SYS', msg, chatId);
+      this.finalizeTurn(chatId, false);
       store.forceResetSession(chatId);
     }
   }
@@ -309,34 +536,25 @@ class LiveAcpClientManager {
 
   stopChat(chatId: string): void {
     this.flushAllDeltas();
-    this.send({ type: 'stop', chatId });
-    this.activePermissionRpc.delete(chatId);
+    // Send ACP session/cancel instead of killing the process, preserving conversation context
+    this.send({ type: 'cancel', chatId });
+    this.pendingPermissionRpcs.delete(chatId);
     this.streamingMsgIds.delete(chatId);
     this.activeThoughtStepIds.delete(chatId);
-    this.finishTurnTiming(chatId);
+    this.finalizeTurn(chatId, false);
     const store = useTelemetryStore.getState();
     store.forceResetSession(chatId);
-    store.appendSessionRunLog('SYS', 'stopped agy acp turn (forced IDLE)', chatId);
+    store.appendSessionRunLog('SYS', 'cancelled active agy acp turn', chatId);
   }
 
   deleteChat(chatId: string): void {
     this.pendingMsgChunks.delete(chatId);
     this.pendingThoughtChunks.delete(chatId);
     this.send({ type: 'delete', chatId });
-    this.activePermissionRpc.delete(chatId);
+    this.pendingPermissionRpcs.delete(chatId);
     this.streamingMsgIds.delete(chatId);
     this.activeThoughtStepIds.delete(chatId);
-    this.turnStartTimes.delete(chatId);
-    this.turnReportedUsage.delete(chatId);
-  }
-
-  private finishTurnTiming(chatId: string): void {
-    const startedAt = this.turnStartTimes.get(chatId);
-    if (startedAt !== undefined) {
-      this.turnStartTimes.delete(chatId);
-      const elapsed = Math.max(0, Date.now() - startedAt);
-      useTelemetryStore.getState().addSessionTokens({ activeTimeMs: elapsed }, chatId);
-    }
+    this.activeTurns.delete(chatId);
   }
 
   private applyReportedUsage(
@@ -358,8 +576,22 @@ class LiveAcpClientManager {
     );
 
     if (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0 || cachedTokens > 0) {
-      this.turnReportedUsage.add(chatId);
-      useTelemetryStore.getState().addSessionTokens(
+      const turn = this.activeTurns.get(chatId);
+      const estSub = turn
+        ? {
+            inputTokens: inputTokens > 0 ? turn.estimatedInputAdded : 0,
+            outputTokens: outputTokens > 0 ? turn.estimatedOutputAdded : 0,
+            thinkingTokens: thinkingTokens > 0 ? turn.estimatedThinkingAdded : 0,
+          }
+        : {};
+      if (turn) {
+        turn.reportedUsage = true;
+        if (inputTokens > 0) turn.estimatedInputAdded = 0;
+        if (outputTokens > 0) turn.estimatedOutputAdded = 0;
+        if (thinkingTokens > 0) turn.estimatedThinkingAdded = 0;
+      }
+      useTelemetryStore.getState().reconcileSessionTokens(
+        estSub,
         {
           inputTokens: inputTokens > 0 ? inputTokens : 0,
           outputTokens: outputTokens > 0 ? outputTokens : 0,
@@ -381,7 +613,7 @@ class LiveAcpClientManager {
       if (chatId) {
         store.appendSessionRunLog(
           'SYS',
-          `auth required: ${String(payload.message ?? 'missing ~/.gemini/antigravity-acp/ credentials')}`,
+          `auth required: ${String(payload.message ?? 'missing credentials')}`,
           chatId
         );
       }
@@ -398,31 +630,79 @@ class LiveAcpClientManager {
 
     if (!chatId || !store.sessions.some((s) => s.id === chatId)) return;
 
+    if (type === 'bridge_log') {
+      store.appendSessionRunLog('SYS', String(payload.message ?? ''), chatId);
+      return;
+    }
+
     if (type === 'stderr') {
       store.appendSessionRunLog('SYS', `[stderr] ${String(payload.message ?? '')}`, chatId);
       return;
     }
 
-    if (type === 'prompt_done' || type === 'process_exit') {
+    if (type === 'turn_error') {
       this.flushAllDeltas();
-      if (payload.usage && typeof payload.usage === 'object') {
-        this.applyReportedUsage(chatId, payload.usage as Record<string, unknown>);
+      const errMsg = String(payload.message ?? 'Unknown ACP error');
+      const turn = this.activeTurns.get(chatId);
+      if (turn) {
+        turn.hadError = true;
       }
-      this.finishTurnTiming(chatId);
+      store.appendSessionRunLog('SYS', `[error] ${errMsg}`, chatId);
+      store.appendSessionMessage('error', errMsg, chatId);
+      return;
+    }
+
+    if (type === 'process_exit') {
+      this.flushAllDeltas();
+      const turn = this.activeTurns.get(chatId);
+      const exitMsg = String(
+        payload.message ??
+          `agy acp exited unexpectedly (code=${String(payload.code ?? 'null')})`
+      );
+      if (turn && !turn.hadError) {
+        turn.hadError = true;
+        store.appendSessionMessage('error', exitMsg, chatId);
+      }
+      this.finalizeTurn(chatId, false);
       this.streamingMsgIds.delete(chatId);
-      this.activePermissionRpc.delete(chatId);
+      this.pendingPermissionRpcs.delete(chatId);
       const stepId = this.activeThoughtStepIds.get(chatId);
       if (stepId) {
-        store.updateSessionStepStatus(stepId, 'done', undefined, chatId);
+        store.updateSessionStepStatus(stepId, 'rejected', undefined, chatId);
         this.activeThoughtStepIds.delete(chatId);
       }
-      store.setSessionPendingApproval(null, chatId);
+      store.clearSessionApprovals(chatId);
+      store.setSessionAgentState('IDLE', chatId);
+      return;
+    }
+
+    if (type === 'prompt_done') {
+      this.flushAllDeltas();
+      const failed = Boolean(payload.failed);
+      if (!failed && payload.usage && typeof payload.usage === 'object') {
+        this.applyReportedUsage(chatId, payload.usage as Record<string, unknown>);
+      }
+      this.finalizeTurn(chatId, !failed);
+      this.streamingMsgIds.delete(chatId);
+      this.pendingPermissionRpcs.delete(chatId);
+      const stepId = this.activeThoughtStepIds.get(chatId);
+      if (stepId) {
+        store.updateSessionStepStatus(
+          stepId,
+          failed ? 'rejected' : 'done',
+          undefined,
+          chatId
+        );
+        this.activeThoughtStepIds.delete(chatId);
+      }
+      store.clearSessionApprovals(chatId);
       store.setSessionAgentState('IDLE', chatId);
       return;
     }
 
     if (type === 'session/request_permission') {
       this.flushAllDeltas();
+      this.markTurnAccepted(chatId);
       const rpcId = payload.rpcId as number | string | undefined;
       const params = (payload.params ?? {}) as Record<string, unknown>;
       const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
@@ -432,7 +712,6 @@ class LiveAcpClientManager {
         kind || params.summary || 'agy requested approval to run a tool.'
       );
 
-      // Enforce Approval Policy: auto-all or auto-safe
       const policy = store.approvalPolicy;
       const shouldAutoApprove =
         policy === 'auto-all' ||
@@ -454,13 +733,21 @@ class LiveAcpClientManager {
           chatId
         );
         if (!sent) {
+          store.appendSessionMessage(
+            'error',
+            `Bridge disconnected while auto-approving ${title}.`,
+            chatId
+          );
+          this.finalizeTurn(chatId, false);
           store.forceResetSession(chatId);
         }
         return;
       }
 
       if (rpcId !== undefined) {
-        this.activePermissionRpc.set(chatId, rpcId);
+        const existingQueue = this.pendingPermissionRpcs.get(chatId) ?? [];
+        existingQueue.push(rpcId);
+        this.pendingPermissionRpcs.set(chatId, existingQueue);
       }
       const diffPreview = String(
         toolCall.rawInput
@@ -468,8 +755,7 @@ class LiveAcpClientManager {
           : 'Review command details before approving.'
       );
 
-      store.setSessionAgentState('APPROVAL_GATE', chatId);
-      store.setSessionPendingApproval(
+      store.enqueueSessionApproval(
         {
           id: String(rpcId ?? `gate_${Date.now()}`),
           title,
@@ -495,17 +781,21 @@ class LiveAcpClientManager {
         const content = (update.content ?? {}) as Record<string, unknown>;
         const text = String(content.text ?? update.text ?? '');
         if (!text) return;
-        store.setSessionAgentState('THINKING', chatId);
+        this.markTurnAccepted(chatId);
+
         let stepId = this.activeThoughtStepIds.get(chatId);
         if (!stepId) {
           const sess = store.sessions.find((s) => s.id === chatId);
+          if (sess && sess.agentState !== 'THINKING') {
+            store.setSessionAgentState('THINKING', chatId);
+          }
           const num = String((sess?.steps.length ?? 0) + 1).padStart(2, '0');
-          stepId = `step_${num}`;
+          stepId = `step_${num}_${Date.now()}`;
           this.activeThoughtStepIds.set(chatId, stepId);
           store.upsertSessionStep(
             {
               id: stepId,
-              code: stepId,
+              code: `step_${num}`,
               title: 'thinking',
               status: 'running',
               thoughtBuffer: '',
@@ -524,22 +814,33 @@ class LiveAcpClientManager {
         this.scheduleFlush();
       } else if (kind === 'tool_call') {
         this.flushAllDeltas();
+        this.markTurnAccepted(chatId);
         const toolId = String(update.toolCallId ?? `tool_${Date.now()}`);
         const title = String(update.title ?? update.name ?? 'tool_call');
+        const outputTail = extractOutputTail(update);
         store.setSessionAgentState('TOOL_ACTIVE', chatId);
-        store.triggerPulse();
         store.addSessionTokens({ toolCalls: 1 }, chatId);
+
+        const diff = extractDiffFromToolCall(update);
+        if (diff) {
+          store.setSessionActiveDiff(diff, chatId);
+          store.appendSessionRunLog(
+            'DIFF',
+            `${diff.filePath} (+${diff.additions} -${diff.deletions})`,
+            chatId
+          );
+        }
 
         let stepId = this.activeThoughtStepIds.get(chatId);
         if (!stepId) {
           const sess = store.sessions.find((s) => s.id === chatId);
           const num = String((sess?.steps.length ?? 0) + 1).padStart(2, '0');
-          stepId = `step_${num}`;
+          stepId = `step_${num}_${Date.now()}`;
           this.activeThoughtStepIds.set(chatId, stepId);
           store.upsertSessionStep(
             {
               id: stepId,
-              code: stepId,
+              code: `step_${num}`,
               title: 'tool_dispatch',
               status: 'running',
               thoughtBuffer: '',
@@ -561,6 +862,7 @@ class LiveAcpClientManager {
             status: 'running',
             durationMs: 0,
             startedAt: Date.now(),
+            outputTail,
           },
           chatId
         );
@@ -568,9 +870,25 @@ class LiveAcpClientManager {
       } else if (kind === 'tool_call_update') {
         this.flushAllDeltas();
         const toolId = String(update.toolCallId ?? '');
-        const statusRaw = String(update.status ?? 'completed');
-        const status =
-          statusRaw === 'failed' || statusRaw === 'rejected' ? 'rejected' : 'done';
+        const statusRaw = String(update.status ?? '');
+        const status: 'running' | 'done' | 'rejected' =
+          statusRaw === 'failed' || statusRaw === 'rejected'
+            ? 'rejected'
+            : statusRaw === 'in_progress' || statusRaw === 'pending' || statusRaw === 'running'
+              ? 'running'
+              : 'done';
+        const outputTail = extractOutputTail(update);
+
+        const diff = extractDiffFromToolCall(update);
+        if (diff) {
+          store.setSessionActiveDiff(diff, chatId);
+          store.appendSessionRunLog(
+            'DIFF',
+            `${diff.filePath} (+${diff.additions} -${diff.deletions})`,
+            chatId
+          );
+        }
+
         const stepId = this.activeThoughtStepIds.get(chatId);
         if (stepId && toolId) {
           const sess = store.sessions.find((s) => s.id === chatId);
@@ -586,8 +904,9 @@ class LiveAcpClientManager {
               tool: String(update.kind ?? existingWorker?.tool ?? 'mcp'),
               model: 'agy acp',
               status,
-              durationMs: Math.max(1, Date.now() - startedAt),
+              durationMs: status === 'running' ? 0 : Math.max(1, Date.now() - startedAt),
               startedAt,
+              outputTail: outputTail ?? existingWorker?.outputTail,
             },
             chatId
           );
@@ -597,6 +916,7 @@ class LiveAcpClientManager {
         const content = (update.content ?? {}) as Record<string, unknown>;
         const text = String(content.text ?? update.text ?? '');
         if (!text) return;
+        this.markTurnAccepted(chatId);
 
         const prev = this.pendingMsgChunks.get(chatId) ?? '';
         this.pendingMsgChunks.set(chatId, prev + text);
@@ -618,7 +938,6 @@ export function useLiveAcpBridge(): void {
     };
   }, []);
 
-  // Pre-warm agy acp whenever the user switches to or creates a chat
   useEffect(() => {
     if (activeSessionId) {
       liveAcpClient.warmupChat(activeSessionId);

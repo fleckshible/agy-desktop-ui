@@ -52,11 +52,22 @@ export function MinimalWebGLCanvas() {
     const container = containerRef.current;
     if (!container) return;
 
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'low-power',
+        alpha: false,
+      });
+    } catch {
+      // Gracefully degrade to solid #0E0E0F canvas on GPU/VM failure
+      return;
+    }
+
     const width = window.innerWidth;
     const height = window.innerHeight;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
-    // Pure matte charcoal void + atmospheric exponential fog
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0E0E0F');
     scene.fog = new THREE.FogExp2('#0E0E0F', 0.04);
@@ -64,17 +75,11 @@ export function MinimalWebGLCanvas() {
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 80);
     camera.position.set(0, 1.4, 11.5);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance',
-      alpha: false,
-    });
     renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height);
     renderer.setClearColor(0x0e0e0f, 1);
     container.appendChild(renderer.domElement);
 
-    // Restrained monochrome lighting
     const ambientLight = new THREE.AmbientLight(0xffffff, 0.45);
     scene.add(ambientLight);
 
@@ -152,7 +157,6 @@ export function MinimalWebGLCanvas() {
     const cageLines = new THREE.LineSegments(cageEdgesGeo, cageMat);
     centerpieceGroup.add(cageLines);
 
-    // Delicate geometric accent rings
     const ringGeo1 = new THREE.RingGeometry(2.85, 2.875, 96);
     const ringMat1 = new THREE.MeshBasicMaterial({
       color: 0xe3e3e3,
@@ -198,7 +202,6 @@ export function MinimalWebGLCanvas() {
     const motes = new THREE.Points(moteGeo, moteMat);
     scene.add(motes);
 
-    // Subscribe to active chat's agentState & any streaming activity outside React render cycle
     let currentAgentState: AgentState = getActiveSession(
       useTelemetryStore.getState()
     ).agentState;
@@ -215,7 +218,6 @@ export function MinimalWebGLCanvas() {
       );
     });
 
-    // Damped mouse-parallax camera tracking
     const pointerTarget = { x: 0, y: 0 };
     const pointerCurrent = { x: 0, y: 0 };
 
@@ -225,18 +227,22 @@ export function MinimalWebGLCanvas() {
     };
     window.addEventListener('mousemove', handleMouseMove, { passive: true });
 
+    let resizeTimer: number | null = null;
     const handleResize = () => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      const pr = Math.min(window.devicePixelRatio || 1, 2);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setPixelRatio(pr);
-      renderer.setSize(w, h);
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const pr = Math.min(window.devicePixelRatio || 1, 2);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setPixelRatio(pr);
+        renderer.setSize(w, h);
+      }, 150);
     };
     window.addEventListener('resize', handleResize);
 
-    // Smoothly interpolated motion state
     let curWireOp = STATE_MOTION.IDLE.wireOpacity;
     let curTerrainOp = STATE_MOTION.IDLE.terrainOpacity;
     let curRotSpeed = STATE_MOTION.IDLE.rotSpeed;
@@ -249,9 +255,27 @@ export function MinimalWebGLCanvas() {
     let rafId = 0;
     let lastRenderTime = 0;
     let isDisposed = false;
+    let isWindowBlurred = false;
+    let isContextLost = false;
+
+    const shouldPause = () =>
+      isDisposed || document.hidden || isWindowBlurred || isContextLost;
+
+    const stopLoop = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const startLoop = () => {
+      if (shouldPause() || rafId) return;
+      clock.getDelta();
+      rafId = window.requestAnimationFrame(animate);
+    };
 
     const animate = (now: number) => {
-      if (isDisposed || document.hidden) {
+      if (shouldPause()) {
         rafId = 0;
         return;
       }
@@ -278,7 +302,6 @@ export function MinimalWebGLCanvas() {
 
       wavePhase += dt * curWaveSpeed;
 
-      // Subtle approval gate monochrome breath
       const gateBreath =
         currentAgentState === 'APPROVAL_GATE'
           ? Math.sin(elapsed * 3.0) * 0.08
@@ -289,16 +312,17 @@ export function MinimalWebGLCanvas() {
       ringMat1.opacity = Math.max(0.04, curRingOp + gateBreath * 0.6);
       ringMat2.opacity = Math.max(0.03, curRingOp * 0.72);
 
-      // Gentle terrain undulation
       for (let i = 0; i < terrainPos.count; i++) {
         const x = terrainPos.getX(i);
         const z = terrainPos.getZ(i);
-        const ripple = Math.sin(x * 0.28 + wavePhase) * Math.cos(z * 0.22 + wavePhase * 0.7) * 0.28;
+        const ripple =
+          Math.sin(x * 0.28 + wavePhase) *
+          Math.cos(z * 0.22 + wavePhase * 0.7) *
+          0.28;
         terrainPos.setY(i, baseTerrainY[i] + ripple);
       }
       terrainPos.needsUpdate = true;
 
-      // Weightless centerpiece rotation
       centerpieceGroup.rotation.y += dt * curRotSpeed;
       centerpieceGroup.rotation.x = Math.sin(elapsed * 0.22) * 0.14;
       centerpieceGroup.position.y = 0.45 + Math.sin(elapsed * 0.45) * 0.16;
@@ -306,7 +330,6 @@ export function MinimalWebGLCanvas() {
       ring1.rotation.z += dt * curRotSpeed * 0.55;
       ring2.rotation.z -= dt * curRotSpeed * 0.4;
 
-      // Slow drifting dust motes
       const mPos = moteGeo.attributes.position as THREE.BufferAttribute;
       for (let i = 0; i < moteCount; i++) {
         let y = mPos.getY(i) + dt * moteSpeeds[i];
@@ -315,7 +338,6 @@ export function MinimalWebGLCanvas() {
       }
       mPos.needsUpdate = true;
 
-      // Damped mouse-parallax camera
       const camLerp = 1 - Math.exp(-dt * 3.0);
       pointerCurrent.x += (pointerTarget.x - pointerCurrent.x) * camLerp;
       pointerCurrent.y += (pointerTarget.y - pointerCurrent.y) * camLerp;
@@ -328,28 +350,44 @@ export function MinimalWebGLCanvas() {
     };
 
     const handleVisibilityChange = () => {
-      if (document.hidden) {
-        if (rafId) {
-          window.cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else if (!isDisposed && !rafId) {
-        clock.getDelta(); // reset delta after pause
-        rafId = window.requestAnimationFrame(animate);
-      }
+      if (document.hidden) stopLoop();
+      else startLoop();
     };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const handleBlur = () => {
+      isWindowBlurred = true;
+      stopLoop();
+    };
+    const handleFocus = () => {
+      isWindowBlurred = false;
+      startLoop();
+    };
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      isContextLost = true;
+      stopLoop();
+    };
+    const handleContextRestored = () => {
+      isContextLost = false;
+      startLoop();
+    };
 
-    if (!document.hidden) {
-      rafId = window.requestAnimationFrame(animate);
-    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('focus', handleFocus);
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    startLoop();
 
     return () => {
       isDisposed = true;
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-      }
+      stopLoop();
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('focus', handleFocus);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
       unsubscribe();
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('resize', handleResize);

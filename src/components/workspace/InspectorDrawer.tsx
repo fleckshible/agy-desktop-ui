@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Cpu, FileCode2, Folder, ScrollText, X } from 'lucide-react';
+import { Cpu, FileCode2, Folder, Loader2, ScrollText, X } from 'lucide-react';
 import {
   getActiveSession,
   getFolderBasename,
@@ -17,31 +17,56 @@ const LOG_FILTERS: Array<{ id: 'ALL' | RunLogTag; label: string }> = [
   { id: 'SYS', label: 'Sys' },
 ];
 
+function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}m ${String(rem).padStart(2, '0')}s`;
+}
+
 export function InspectorDrawer() {
-  const inspectorOpen = useTelemetryStore((s) => s.inspectorOpen);
   const inspectorTab = useTelemetryStore((s) => s.inspectorTab);
   const setInspectorOpen = useTelemetryStore((s) => s.setInspectorOpen);
   const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
   const activeSession = useTelemetryStore(getActiveSession);
 
   const [logFilter, setLogFilter] = useState<'ALL' | RunLogTag>('ALL');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const logBodyRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   const { activeDiff, steps, runLog } = activeSession;
   const workers = steps.flatMap((step) =>
     step.workers.map((w) => ({ ...w, stepCode: step.code }))
   );
+  const runningWorkers = workers.filter((w) => w.status === 'running');
+  const completedWorkers = workers.filter((w) => w.status !== 'running').reverse();
 
   const filteredLogs =
     logFilter === 'ALL'
       ? runLog
       : runLog.filter((entry) => entry.tag === logFilter);
 
+  // Live 1s elapsed timer while any background task is running
   useEffect(() => {
-    if (inspectorOpen && inspectorTab === 'activity') {
-      logEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    if (runningWorkers.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [runningWorkers.length]);
+
+  useEffect(() => {
+    if (inspectorTab !== 'activity') return;
+    if (window.getSelection()?.toString()) return;
+    const container = logBodyRef.current;
+    if (container) {
+      const distFromBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight;
+      if (distFromBottom > 80) return;
     }
-  }, [inspectorOpen, inspectorTab, filteredLogs.length]);
+    logEndRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, [inspectorTab, filteredLogs.length]);
 
   const tabs: Array<{
     id: InspectorTab;
@@ -56,10 +81,7 @@ export function InspectorDrawer() {
 
   return (
     <aside
-      className={`gm-inspector-pane ${
-        inspectorOpen ? 'gm-inspector-pane--open' : ''
-      }`}
-      aria-hidden={!inspectorOpen}
+      className="gm-inspector-pane gm-inspector-pane--open"
       aria-label="Docked inspector panel"
     >
       <div className="gm-inspector-pane__inner">
@@ -107,7 +129,7 @@ export function InspectorDrawer() {
           })}
         </div>
 
-        <div className="gm-drawer__body">
+        <div className="gm-drawer__body" ref={logBodyRef}>
           {inspectorTab === 'changes' && (
             <div className="gm-drawer-section">
               {activeDiff ? (
@@ -152,26 +174,81 @@ export function InspectorDrawer() {
               {workers.length === 0 ? (
                 <div className="gm-drawer-empty">No tasks dispatched in this chat yet.</div>
               ) : (
-                <div className="gm-drawer-workers">
-                  {workers.map((worker) => (
-                    <div key={`${worker.stepCode}-${worker.id}`} className="gm-drawer-worker-card">
-                      <div className="gm-drawer-worker-card__top">
-                        <span className="gm-drawer-worker-card__label font-mono">
-                          {worker.label}
-                        </span>
-                        <span className={`gm-badge-status gm-badge-status--${worker.status}`}>
-                          {worker.status}
-                        </span>
+                <>
+                  {runningWorkers.length > 0 && (
+                    <div className="gm-inspector-group">
+                      <div className="gm-inspector-group__title">
+                        <span className="gm-live-progress__dot" />
+                        <span>Active / Running ({runningWorkers.length})</span>
                       </div>
-                      <div className="gm-drawer-worker-card__meta">
-                        <span className="gm-worker-model-tag">{worker.model}</span>
-                        <span className="font-mono">
-                          {worker.durationMs > 0 ? `${worker.durationMs}ms` : 'running…'}
-                        </span>
+                      <div className="gm-drawer-workers">
+                        {runningWorkers.map((worker) => (
+                          <div
+                            key={`${worker.stepCode}-${worker.id}`}
+                            className="gm-drawer-worker-card gm-drawer-worker-card--running"
+                          >
+                            <div className="gm-drawer-worker-card__top">
+                              <span className="gm-drawer-worker-card__label font-mono">
+                                <Loader2 size={12} strokeWidth={1.75} className="gm-spin-icon" />
+                                <span>{worker.label}</span>
+                              </span>
+                              <span className="gm-badge-status gm-badge-status--running font-mono">
+                                {formatElapsed(nowMs - worker.startedAt)}
+                              </span>
+                            </div>
+                            <div className="gm-drawer-worker-card__meta">
+                              <span className="gm-worker-model-tag">{worker.tool}</span>
+                              <span className="font-mono">waiting…</span>
+                            </div>
+                            {worker.outputTail && (
+                              <pre className="gm-live-progress__tail font-mono">
+                                {worker.outputTail}
+                              </pre>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     </div>
-                  ))}
-                </div>
+                  )}
+
+                  {completedWorkers.length > 0 && (
+                    <div className="gm-inspector-group">
+                      <div className="gm-inspector-group__title">
+                        <span>Completed ({completedWorkers.length})</span>
+                      </div>
+                      <div className="gm-drawer-workers">
+                        {completedWorkers.map((worker) => (
+                          <div
+                            key={`${worker.stepCode}-${worker.id}`}
+                            className="gm-drawer-worker-card"
+                          >
+                            <div className="gm-drawer-worker-card__top">
+                              <span className="gm-drawer-worker-card__label font-mono">
+                                {worker.label}
+                              </span>
+                              <span className={`gm-badge-status gm-badge-status--${worker.status}`}>
+                                {worker.status}
+                              </span>
+                            </div>
+                            <div className="gm-drawer-worker-card__meta">
+                              <span className="gm-worker-model-tag">{worker.tool}</span>
+                              <span className="font-mono">
+                                {worker.durationMs >= 1000
+                                  ? formatElapsed(worker.durationMs)
+                                  : `${worker.durationMs}ms`}
+                              </span>
+                            </div>
+                            {worker.outputTail && (
+                              <pre className="gm-live-progress__tail font-mono">
+                                {worker.outputTail}
+                              </pre>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

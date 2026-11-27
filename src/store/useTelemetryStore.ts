@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 
 export type AgentState = 'IDLE' | 'THINKING' | 'TOOL_ACTIVE' | 'APPROVAL_GATE';
 export type StepStatus = 'running' | 'done' | 'rejected';
@@ -17,6 +17,7 @@ export interface WorkerRow {
   status: StepStatus;
   durationMs: number;
   startedAt: number;
+  outputTail?: string;
 }
 
 export interface StepItem {
@@ -59,7 +60,7 @@ export interface ActiveDiff {
 
 export interface FeedMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'error';
   content: string;
   timestamp: string;
 }
@@ -89,6 +90,7 @@ export interface ChatSession {
   steps: StepItem[];
   activeDiff: ActiveDiff | null;
   pendingApproval: PendingApproval | null;
+  pendingApprovals: PendingApproval[];
   runLog: RunLogEntry[];
   tokenUsage: TokenUsage;
 }
@@ -192,13 +194,6 @@ const INITIAL_EXTENSIONS: ExtensionPlugin[] = [
     enabled: true,
   },
   {
-    id: 'ext-blender-helpers',
-    name: 'Blender Scene Helpers',
-    description: 'Prompt macros and camera-rig templates for PBR MuJoCo & Blender workflows.',
-    version: 'v0.9.5',
-    enabled: false,
-  },
-  {
     id: 'ext-slash-cmds',
     name: 'Custom Slash Commands',
     description: 'Registers workspace-local `/review`, `/bench`, and `/ship` shortcuts.',
@@ -212,7 +207,7 @@ const INITIAL_MCP_SERVERS: McpServerItem[] = [
     id: 'blender-mcp',
     name: 'blender-mcp',
     description: 'Live 3D scene inspection, mesh scripting, and PBR asset generation via Blender.',
-    enabled: true,
+    enabled: false,
     toolsCount: 11,
     command: 'uvx blender-mcp',
   },
@@ -220,7 +215,7 @@ const INITIAL_MCP_SERVERS: McpServerItem[] = [
     id: 'filesystem',
     name: 'filesystem',
     description: 'Scoped workspace read/write, atomic patching, and AST-aware file search.',
-    enabled: true,
+    enabled: false,
     toolsCount: 8,
     command: 'npx @modelcontextprotocol/server-filesystem',
   },
@@ -228,17 +223,9 @@ const INITIAL_MCP_SERVERS: McpServerItem[] = [
     id: 'git',
     name: 'git',
     description: 'Branch inspection, hunk-level diff staging, blame lookup, and commit history.',
-    enabled: true,
+    enabled: false,
     toolsCount: 9,
     command: 'uvx mcp-server-git',
-  },
-  {
-    id: 'browser-cdp',
-    name: 'browser-cdp',
-    description: 'Headless Chromium DevTools bridge for live DOM inspection and visual checks.',
-    enabled: true,
-    toolsCount: 6,
-    command: 'npx @agy/mcp-browser-cdp',
   },
   {
     id: 'vercel-deploy',
@@ -252,6 +239,16 @@ const INITIAL_MCP_SERVERS: McpServerItem[] = [
 
 const DEFAULT_PATH = '/workspace/project';
 const MAX_RUN_LOG = 120;
+const MAX_STEPS_PER_CHAT = 60;
+const MAX_THOUGHT_CHARS = 4000;
+const PERSIST_DEBOUNCE_MS = 1500;
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function formatTimestamp(date = new Date()): string {
   const hh = String(date.getHours()).padStart(2, '0');
@@ -267,13 +264,114 @@ export function getFolderBasename(fullPath: string): string {
   return parts[parts.length - 1] || cleaned || 'workspace';
 }
 
-let logSeq = 0;
-let msgSeq = 0;
-let sessionSeq = 1;
+function emptyUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cachedTokens: 0,
+    requests: 0,
+    toolCalls: 0,
+    activeTimeMs: 0,
+  };
+}
+
+function boundSteps(steps: StepItem[]): StepItem[] {
+  const sliced = steps.length > MAX_STEPS_PER_CHAT ? steps.slice(-MAX_STEPS_PER_CHAT) : steps;
+  return sliced.map((st, idx) => {
+    const isOld = idx < sliced.length - 6;
+    if (isOld && st.thoughtBuffer.length > MAX_THOUGHT_CHARS) {
+      return {
+        ...st,
+        thoughtBuffer: `${st.thoughtBuffer.slice(0, MAX_THOUGHT_CHARS)}…`,
+      };
+    }
+    return st;
+  });
+}
+
+// Debounced persistence driver (Electron userData JSON file with localStorage fallback)
+let pendingPersistName: string | null = null;
+let pendingPersistValue: string | null = null;
+let persistTimer: number | null = null;
+
+function writeStorageNow(name: string, value: string): void {
+  if (typeof window !== 'undefined' && window.electronAPI?.savePersistedState) {
+    void window.electronAPI.savePersistedState(value).catch(() => {
+      try {
+        window.localStorage.setItem(name, value);
+      } catch {
+        // ignore quota errors
+      }
+    });
+    return;
+  }
+  try {
+    window.localStorage.setItem(name, value);
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function flushPersistedState(): void {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (pendingPersistName !== null && pendingPersistValue !== null) {
+    const n = pendingPersistName;
+    const v = pendingPersistValue;
+    pendingPersistName = null;
+    pendingPersistValue = null;
+    writeStorageNow(n, v);
+  }
+}
+
+const debouncedStateStorage: StateStorage = {
+  getItem: async (name: string): Promise<string | null> => {
+    if (typeof window !== 'undefined' && window.electronAPI?.loadPersistedState) {
+      try {
+        const fromDisk = await window.electronAPI.loadPersistedState();
+        if (fromDisk) return fromDisk;
+      } catch {
+        // fallback to localStorage
+      }
+    }
+    try {
+      return window.localStorage.getItem(name);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name: string, value: string): void => {
+    pendingPersistName = name;
+    pendingPersistValue = value;
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+    }
+    persistTimer = window.setTimeout(() => {
+      persistTimer = null;
+      flushPersistedState();
+    }, PERSIST_DEBOUNCE_MS);
+  },
+  removeItem: (name: string): void => {
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    pendingPersistName = null;
+    pendingPersistValue = null;
+    try {
+      window.localStorage.removeItem(name);
+    } catch {
+      // ignore
+    }
+  },
+};
 
 const INITIAL_SESSIONS: ChatSession[] = [
   {
-    id: 'session-1',
+    id: makeId('session'),
     title: 'New chat',
     updatedAt: 'Just now',
     workspacePath: DEFAULT_PATH,
@@ -287,16 +385,9 @@ const INITIAL_SESSIONS: ChatSession[] = [
     steps: [],
     activeDiff: null,
     pendingApproval: null,
+    pendingApprovals: [],
     runLog: [],
-    tokenUsage: {
-      inputTokens: 0,
-      outputTokens: 0,
-      thinkingTokens: 0,
-      cachedTokens: 0,
-      requests: 0,
-      toolCalls: 0,
-      activeTimeMs: 0,
-    },
+    tokenUsage: emptyUsage(),
   },
 ];
 
@@ -311,14 +402,13 @@ export interface TelemetryState {
   authRequired: boolean;
   agyInstalled: boolean | null;
   agyVersion: string | null;
-  pulseNonce: number;
 
   // Global Defaults & Settings
   defaultWorkspacePath: string;
   recentPaths: string[];
   approvalPolicy: ApprovalPolicy;
 
-  // Extensions & MCP Servers (separated)
+  // Extensions & MCP Servers
   extensions: ExtensionPlugin[];
   mcpServers: McpServerItem[];
 
@@ -340,7 +430,6 @@ export interface TelemetryState {
   hydrateDefaultWorkspacePath: (path: string) => void;
   setDefaultWorkspacePath: (path: string) => void;
   setApprovalPolicy: (policy: ApprovalPolicy) => void;
-  triggerPulse: () => void;
 
   // Extensions & MCP Actions
   toggleExtension: (id: string) => void;
@@ -354,7 +443,7 @@ export interface TelemetryState {
   renameSession: (sessionId: string, title: string) => void;
   deleteSession: (sessionId: string) => void;
 
-  // Per-Session Actions (optional sessionId defaults to activeSessionId)
+  // Per-Session Actions
   setSessionWorkspacePath: (path: string, sessionId?: string) => void;
   setSessionModel: (modelId: string, sessionId?: string) => void;
   setSessionPlannerModel: (modelId: string, sessionId?: string) => void;
@@ -363,7 +452,7 @@ export interface TelemetryState {
   cycleSessionThinkingLevel: (sessionId?: string) => void;
   toggleSessionSwarm: (sessionId?: string) => void;
   setSessionAgentState: (state: AgentState, sessionId?: string) => void;
-  appendSessionMessage: (role: 'user' | 'assistant', content: string, sessionId?: string) => void;
+  appendSessionMessage: (role: 'user' | 'assistant' | 'error', content: string, sessionId?: string) => void;
   appendToLastAssistantMessage: (chunk: string, sessionId?: string) => void;
   upsertSessionStep: (step: StepItem, sessionId?: string) => void;
   appendSessionThoughtChunk: (stepId: string, chunk: string, sessionId?: string) => void;
@@ -374,12 +463,18 @@ export interface TelemetryState {
     durationMs?: number,
     sessionId?: string
   ) => void;
-  setSessionPendingApproval: (approval: PendingApproval | null, sessionId?: string) => void;
+  enqueueSessionApproval: (approval: PendingApproval, sessionId?: string) => void;
+  clearSessionApprovals: (sessionId?: string) => void;
   resolveSessionApproval: (decision: 'approved' | 'rejected', sessionId?: string) => void;
   forceResetSession: (sessionId?: string) => void;
   appendSessionRunLog: (tag: RunLogTag, message: string, sessionId?: string) => void;
   setSessionActiveDiff: (diff: ActiveDiff | null, sessionId?: string) => void;
   addSessionTokens: (delta: Partial<TokenUsage>, sessionId?: string) => void;
+  reconcileSessionTokens: (
+    subtractEstimated: Partial<TokenUsage>,
+    addAuthoritative: Partial<TokenUsage>,
+    sessionId?: string
+  ) => void;
   resetUsageStats: () => void;
 }
 
@@ -404,19 +499,12 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
   }
   return sessions.map((sess) => {
     const wasInterrupted = sess.agentState !== 'IDLE';
-    const usage = sess.tokenUsage ?? {
-      inputTokens: 0,
-      outputTokens: 0,
-      thinkingTokens: 0,
-      cachedTokens: 0,
-      requests: 0,
-      toolCalls: 0,
-      activeTimeMs: 0,
-    };
+    const usage = sess.tokenUsage ?? emptyUsage();
     return {
       ...sess,
       agentState: 'IDLE',
       pendingApproval: null,
+      pendingApprovals: [],
       tokenUsage: {
         inputTokens: usage.inputTokens ?? 0,
         outputTokens: usage.outputTokens ?? 0,
@@ -426,18 +514,20 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
         toolCalls: usage.toolCalls ?? 0,
         activeTimeMs: usage.activeTimeMs ?? 0,
       },
-      steps: (sess.steps ?? []).map((st) => ({
-        ...st,
-        status: st.status === 'running' ? 'rejected' : st.status,
-        workers: (st.workers ?? []).map((w) =>
-          w.status === 'running' ? { ...w, status: 'rejected' as StepStatus } : w
-        ),
-      })),
+      steps: boundSteps(
+        (sess.steps ?? []).map((st) => ({
+          ...st,
+          status: st.status === 'running' ? 'rejected' : st.status,
+          workers: (st.workers ?? []).map((w) =>
+            w.status === 'running' ? { ...w, status: 'rejected' as StepStatus } : w
+          ),
+        }))
+      ),
       runLog: wasInterrupted
         ? [
             ...(sess.runLog ?? []).slice(-(MAX_RUN_LOG - 1)),
             {
-              id: `log-${++logSeq}`,
+              id: makeId('log'),
               timestamp: formatTimestamp(),
               tag: 'SYS' as RunLogTag,
               message: 'session restored after reload (previous run interrupted)',
@@ -451,533 +541,614 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
 export const useTelemetryStore = create<TelemetryState>()(
   persist(
     (set) => ({
-  activeTab: 'chat',
-  sidebarOpen: true,
-  ambientCoreEnabled: true,
-  inspectorOpen: false,
-  inspectorTab: 'changes',
-  bridgeConnected: false,
-  authRequired: false,
-  agyInstalled: null,
-  agyVersion: null,
-  pulseNonce: 0,
+      activeTab: 'chat',
+      sidebarOpen: true,
+      ambientCoreEnabled: true,
+      inspectorOpen: false,
+      inspectorTab: 'changes',
+      bridgeConnected: false,
+      authRequired: false,
+      agyInstalled: null,
+      agyVersion: null,
 
-  defaultWorkspacePath: DEFAULT_PATH,
-  recentPaths: [DEFAULT_PATH],
-  approvalPolicy: 'always-ask',
+      defaultWorkspacePath: DEFAULT_PATH,
+      recentPaths: [DEFAULT_PATH],
+      approvalPolicy: 'always-ask',
 
-  extensions: INITIAL_EXTENSIONS,
-  mcpServers: INITIAL_MCP_SERVERS,
+      extensions: INITIAL_EXTENSIONS,
+      mcpServers: INITIAL_MCP_SERVERS,
 
-  sessions: INITIAL_SESSIONS,
-  activeSessionId: INITIAL_SESSIONS[0].id,
+      sessions: INITIAL_SESSIONS,
+      activeSessionId: INITIAL_SESSIONS[0].id,
 
-  setActiveTab: (activeTab) => set({ activeTab }),
-  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
-  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
-  toggleAmbientCore: () => set((s) => ({ ambientCoreEnabled: !s.ambientCoreEnabled })),
-  setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
-  toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
-  openInspectorTab: (inspectorTab) => set({ inspectorOpen: true, inspectorTab }),
-  setBridgeConnected: (bridgeConnected) => set({ bridgeConnected }),
-  setAuthRequired: (authRequired) => set({ authRequired }),
-  setAgyStatus: (agyInstalled, version) =>
-    set({ agyInstalled, agyVersion: version ?? null }),
-  hydrateDefaultWorkspacePath: (homePath) =>
-    set((s) => {
-      const clean = homePath.trim();
-      if (!clean) return s;
-      const shouldUpdateDefault = s.defaultWorkspacePath === DEFAULT_PATH;
-      return {
-        defaultWorkspacePath: shouldUpdateDefault ? clean : s.defaultWorkspacePath,
-        recentPaths: [
-          clean,
-          ...s.recentPaths.filter((p) => p !== DEFAULT_PATH && p !== clean),
-        ].slice(0, 6),
-        sessions: s.sessions.map((sess) =>
-          sess.workspacePath === DEFAULT_PATH
-            ? { ...sess, workspacePath: clean }
-            : sess
-        ),
-      };
-    }),
-  setDefaultWorkspacePath: (defaultWorkspacePath) => set({ defaultWorkspacePath }),
-  setApprovalPolicy: (approvalPolicy) => set({ approvalPolicy }),
-  triggerPulse: () => set((s) => ({ pulseNonce: s.pulseNonce + 1 })),
-
-  toggleExtension: (id) =>
-    set((s) => ({
-      extensions: s.extensions.map((ext) =>
-        ext.id === id ? { ...ext, enabled: !ext.enabled } : ext
-      ),
-    })),
-
-  addExtension: ({ name, description, version }) =>
-    set((s) => {
-      const clean = name.trim();
-      if (!clean) return s;
-      const next: ExtensionPlugin = {
-        id: `ext-${Date.now()}`,
-        name: clean,
-        description: description.trim() || 'Custom agy workspace plugin.',
-        version: version?.trim() || 'v1.0.0',
-        enabled: true,
-      };
-      return { extensions: [next, ...s.extensions] };
-    }),
-
-  toggleMcpServer: (id) =>
-    set((s) => ({
-      mcpServers: s.mcpServers.map((srv) =>
-        srv.id === id ? { ...srv, enabled: !srv.enabled } : srv
-      ),
-    })),
-
-  addMcpServer: ({ name, description, command }) =>
-    set((s) => {
-      const clean = name.trim();
-      if (!clean) return s;
-      const next: McpServerItem = {
-        id: `mcp-${Date.now()}`,
-        name: clean,
-        description: description.trim() || 'Custom MCP server integration.',
-        enabled: true,
-        toolsCount: 4,
-        command: command.trim() || `npx ${clean}`,
-      };
-      return { mcpServers: [next, ...s.mcpServers] };
-    }),
-
-  selectSession: (sessionId) =>
-    set((s) => {
-      if (!s.sessions.some((sess) => sess.id === sessionId)) return s;
-      return { activeSessionId: sessionId, activeTab: 'chat' };
-    }),
-
-  createNewSession: (options) =>
-    set((s) => {
-      const id = `session-${++sessionSeq}`;
-      const chosenPath = options?.workspacePath?.trim() || s.defaultWorkspacePath;
-      const folder = getFolderBasename(chosenPath);
-      const chosenTitle = options?.title?.trim() || folder || 'New chat';
-      const recentPaths = [
-        chosenPath,
-        ...s.recentPaths.filter((p) => p !== chosenPath),
-      ].slice(0, 6);
-
-      const newSess: ChatSession = {
-        id,
-        title: chosenTitle,
-        updatedAt: 'Just now',
-        workspacePath: chosenPath,
-        selectedModel: 'gemini-4-neon',
-        plannerModel: 'gemini-4-neon',
-        executorModel: 'gemini-4-hydrogen',
-        thinkingLevel: 'medium',
-        swarmEnabled: true,
-        agentState: 'IDLE',
-        messages: [],
-        steps: [],
-        activeDiff: null,
-        pendingApproval: null,
-        runLog: [],
-        tokenUsage: {
-          inputTokens: 0,
-          outputTokens: 0,
-          thinkingTokens: 0,
-          cachedTokens: 0,
-          requests: 0,
-          toolCalls: 0,
-          activeTimeMs: 0,
-        },
-      };
-      return {
-        recentPaths,
-        sessions: [newSess, ...s.sessions],
-        activeSessionId: id,
-        activeTab: 'chat',
-      };
-    }),
-
-  renameSession: (sessionId, title) =>
-    set((s) => {
-      const clean = title.trim();
-      if (!clean) return s;
-      return {
-        sessions: updateSessionById(s.sessions, sessionId, (sess) => ({
-          ...sess,
-          title: clean,
-        })),
-      };
-    }),
-
-  deleteSession: (sessionId) =>
-    set((s) => {
-      if (s.sessions.length <= 1) return s;
-      const remaining = s.sessions.filter((sess) => sess.id !== sessionId);
-      const nextActive =
-        s.activeSessionId === sessionId ? remaining[0].id : s.activeSessionId;
-      return {
-        sessions: remaining,
-        activeSessionId: nextActive,
-      };
-    }),
-
-  setSessionWorkspacePath: (path, sessionId) =>
-    set((s) => {
-      const clean = path.trim();
-      if (!clean) return s;
-      const targetId = sessionId ?? s.activeSessionId;
-      const recentPaths = [
-        clean,
-        ...s.recentPaths.filter((p) => p !== clean),
-      ].slice(0, 6);
-      return {
-        recentPaths,
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          workspacePath: clean,
-          runLog: [
-            ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
-            {
-              id: `log-${++logSeq}`,
-              timestamp: formatTimestamp(),
-              tag: 'SYS',
-              message: `workspace path -> ${clean}`,
-            },
-          ],
-        })),
-      };
-    }),
-
-  setSessionModel: (modelId, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          selectedModel: modelId,
-          runLog: [
-            ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
-            {
-              id: `log-${++logSeq}`,
-              timestamp: formatTimestamp(),
-              tag: 'SYS',
-              message: `model -> ${modelId}`,
-            },
-          ],
-        })),
-      };
-    }),
-
-  setSessionPlannerModel: (plannerModel, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          plannerModel,
-        })),
-      };
-    }),
-
-  setSessionExecutorModel: (executorModel, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          executorModel,
-        })),
-      };
-    }),
-
-  setSessionThinkingLevel: (thinkingLevel, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          thinkingLevel,
-        })),
-      };
-    }),
-
-  cycleSessionThinkingLevel: (sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      const order: ThinkingLevel[] = ['low', 'medium', 'high'];
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          thinkingLevel: order[(order.indexOf(sess.thinkingLevel) + 1) % order.length],
-        })),
-      };
-    }),
-
-  toggleSessionSwarm: (sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          swarmEnabled: !sess.swarmEnabled,
-        })),
-      };
-    }),
-
-  setSessionAgentState: (agentState, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          agentState,
-        })),
-      };
-    }),
-
-  appendSessionMessage: (role, content, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      const msg: FeedMessage = {
-        id: `msg-${++msgSeq}`,
-        role,
-        content,
-        timestamp: formatTimestamp(),
-      };
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => {
-          const shouldRename =
-            role === 'user' &&
-            (sess.title === 'New chat' || sess.title.startsWith('New Chat'));
+      setActiveTab: (activeTab) => set({ activeTab }),
+      setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+      toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+      toggleAmbientCore: () => set((s) => ({ ambientCoreEnabled: !s.ambientCoreEnabled })),
+      setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
+      toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+      openInspectorTab: (inspectorTab) => set({ inspectorOpen: true, inspectorTab }),
+      setBridgeConnected: (bridgeConnected) =>
+        set((s) => (s.bridgeConnected === bridgeConnected ? s : { bridgeConnected })),
+      setAuthRequired: (authRequired) =>
+        set((s) => (s.authRequired === authRequired ? s : { authRequired })),
+      setAgyStatus: (agyInstalled, version) =>
+        set({ agyInstalled, agyVersion: version ?? null }),
+      hydrateDefaultWorkspacePath: (homePath) =>
+        set((s) => {
+          const clean = homePath.trim();
+          if (!clean) return s;
+          const shouldUpdateDefault = s.defaultWorkspacePath === DEFAULT_PATH;
           return {
-            ...sess,
-            title: shouldRename
-              ? content.slice(0, 28) + (content.length > 28 ? '…' : '')
-              : sess.title,
-            updatedAt: 'Just now',
-            messages: [...sess.messages.slice(-49), msg],
-          };
-        }),
-      };
-    }),
-
-  appendToLastAssistantMessage: (chunk, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => {
-          if (sess.messages.length === 0) return sess;
-          const lastIdx = sess.messages.length - 1;
-          const last = sess.messages[lastIdx];
-          if (last.role !== 'assistant') return sess;
-          const nextMessages = [...sess.messages];
-          nextMessages[lastIdx] = { ...last, content: last.content + chunk };
-          return { ...sess, messages: nextMessages };
-        }),
-      };
-    }),
-
-  upsertSessionStep: (step, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => {
-          const idx = sess.steps.findIndex((st) => st.id === step.id);
-          const steps =
-            idx === -1
-              ? [...sess.steps, step]
-              : sess.steps.map((st, i) => (i === idx ? { ...st, ...step } : st));
-          return { ...sess, steps };
-        }),
-      };
-    }),
-
-  appendSessionThoughtChunk: (stepId, chunk, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          steps: sess.steps.map((st) =>
-            st.id === stepId
-              ? {
-                  ...st,
-                  thoughtBuffer: st.thoughtBuffer + chunk,
-                  durationMs: Date.now() - st.startedAt,
-                }
-              : st
-          ),
-        })),
-      };
-    }),
-
-  upsertSessionWorker: (stepId, worker, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          steps: sess.steps.map((st) => {
-            if (st.id !== stepId) return st;
-            const idx = st.workers.findIndex((w) => w.id === worker.id);
-            const workers =
-              idx === -1
-                ? [...st.workers, worker]
-                : st.workers.map((w, i) => (i === idx ? { ...w, ...worker } : w));
-            return { ...st, workers, durationMs: Date.now() - st.startedAt };
-          }),
-        })),
-      };
-    }),
-
-  updateSessionStepStatus: (stepId, status, durationMs, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          steps: sess.steps.map((st) =>
-            st.id === stepId
-              ? { ...st, status, durationMs: durationMs ?? Date.now() - st.startedAt }
-              : st
-          ),
-        })),
-      };
-    }),
-
-  setSessionPendingApproval: (pendingApproval, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          pendingApproval,
-        })),
-      };
-    }),
-
-  resolveSessionApproval: (decision, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => {
-          const pending = sess.pendingApproval;
-          const logEntry: RunLogEntry = {
-            id: `log-${++logSeq}`,
-            timestamp: formatTimestamp(),
-            tag: 'GATE',
-            message: pending
-              ? `${decision.toUpperCase()} · ${pending.id} (${pending.title})`
-              : `${decision.toUpperCase()} · permission gate cleared`,
-          };
-          return {
-            ...sess,
-            pendingApproval: null,
-            agentState: decision === 'approved' ? 'TOOL_ACTIVE' : 'THINKING',
-            updatedAt: 'Just now',
-            runLog: [...sess.runLog.slice(-(MAX_RUN_LOG - 1)), logEntry],
-          };
-        }),
-      };
-    }),
-
-  forceResetSession: (sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          agentState: 'IDLE',
-          pendingApproval: null,
-          steps: sess.steps.map((st) => ({
-            ...st,
-            status: st.status === 'running' ? 'done' : st.status,
-            durationMs:
-              st.status === 'running' ? Date.now() - st.startedAt : st.durationMs,
-            workers: st.workers.map((w) =>
-              w.status === 'running'
-                ? {
-                    ...w,
-                    status: 'rejected' as StepStatus,
-                    durationMs: Date.now() - w.startedAt,
-                  }
-                : w
+            defaultWorkspacePath: shouldUpdateDefault ? clean : s.defaultWorkspacePath,
+            recentPaths: [
+              clean,
+              ...s.recentPaths.filter((p) => p !== DEFAULT_PATH && p !== clean),
+            ].slice(0, 6),
+            sessions: s.sessions.map((sess) =>
+              sess.workspacePath === DEFAULT_PATH
+                ? { ...sess, workspacePath: clean }
+                : sess
             ),
+          };
+        }),
+      setDefaultWorkspacePath: (defaultWorkspacePath) => set({ defaultWorkspacePath }),
+      setApprovalPolicy: (approvalPolicy) => set({ approvalPolicy }),
+
+      toggleExtension: (id) =>
+        set((s) => ({
+          extensions: s.extensions.map((ext) =>
+            ext.id === id ? { ...ext, enabled: !ext.enabled } : ext
+          ),
+        })),
+
+      addExtension: ({ name, description, version }) =>
+        set((s) => {
+          const clean = name.trim();
+          if (!clean) return s;
+          const next: ExtensionPlugin = {
+            id: makeId('ext'),
+            name: clean,
+            description: description.trim() || 'Custom agy workspace plugin.',
+            version: version?.trim() || 'v1.0.0',
+            enabled: true,
+          };
+          return { extensions: [next, ...s.extensions] };
+        }),
+
+      toggleMcpServer: (id) =>
+        set((s) => ({
+          mcpServers: s.mcpServers.map((srv) =>
+            srv.id === id ? { ...srv, enabled: !srv.enabled } : srv
+          ),
+        })),
+
+      addMcpServer: ({ name, description, command }) =>
+        set((s) => {
+          const clean = name.trim();
+          if (!clean) return s;
+          const next: McpServerItem = {
+            id: makeId('mcp'),
+            name: clean,
+            description: description.trim() || 'Custom MCP server integration.',
+            enabled: true,
+            toolsCount: 4,
+            command: command.trim() || `npx ${clean}`,
+          };
+          return { mcpServers: [next, ...s.mcpServers] };
+        }),
+
+      selectSession: (sessionId) =>
+        set((s) => {
+          if (!s.sessions.some((sess) => sess.id === sessionId)) return s;
+          return { activeSessionId: sessionId, activeTab: 'chat' };
+        }),
+
+      createNewSession: (options) =>
+        set((s) => {
+          const id = makeId('session');
+          const chosenPath = options?.workspacePath?.trim() || s.defaultWorkspacePath;
+          const folder = getFolderBasename(chosenPath);
+          const chosenTitle = options?.title?.trim() || folder || 'New chat';
+          const recentPaths = [
+            chosenPath,
+            ...s.recentPaths.filter((p) => p !== chosenPath),
+          ].slice(0, 6);
+
+          const newSess: ChatSession = {
+            id,
+            title: chosenTitle,
+            updatedAt: 'Just now',
+            workspacePath: chosenPath,
+            selectedModel: 'gemini-4-neon',
+            plannerModel: 'gemini-4-neon',
+            executorModel: 'gemini-4-hydrogen',
+            thinkingLevel: 'medium',
+            swarmEnabled: true,
+            agentState: 'IDLE',
+            messages: [],
+            steps: [],
+            activeDiff: null,
+            pendingApproval: null,
+            pendingApprovals: [],
+            runLog: [],
+            tokenUsage: emptyUsage(),
+          };
+          return {
+            recentPaths,
+            sessions: [newSess, ...s.sessions],
+            activeSessionId: id,
+            activeTab: 'chat',
+          };
+        }),
+
+      renameSession: (sessionId, title) =>
+        set((s) => {
+          const clean = title.trim();
+          if (!clean) return s;
+          return {
+            sessions: updateSessionById(s.sessions, sessionId, (sess) => ({
+              ...sess,
+              title: clean,
+            })),
+          };
+        }),
+
+      deleteSession: (sessionId) =>
+        set((s) => {
+          if (s.sessions.length <= 1) return s;
+          const remaining = s.sessions.filter((sess) => sess.id !== sessionId);
+          const nextActive =
+            s.activeSessionId === sessionId ? remaining[0].id : s.activeSessionId;
+          return {
+            sessions: remaining,
+            activeSessionId: nextActive,
+          };
+        }),
+
+      setSessionWorkspacePath: (path, sessionId) =>
+        set((s) => {
+          const clean = path.trim();
+          if (!clean) return s;
+          const targetId = sessionId ?? s.activeSessionId;
+          const recentPaths = [
+            clean,
+            ...s.recentPaths.filter((p) => p !== clean),
+          ].slice(0, 6);
+          return {
+            recentPaths,
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              workspacePath: clean,
+              runLog: [
+                ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
+                {
+                  id: makeId('log'),
+                  timestamp: formatTimestamp(),
+                  tag: 'SYS',
+                  message: `workspace path -> ${clean}`,
+                },
+              ],
+            })),
+          };
+        }),
+
+      setSessionModel: (modelId, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              selectedModel: modelId,
+              runLog: [
+                ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
+                {
+                  id: makeId('log'),
+                  timestamp: formatTimestamp(),
+                  tag: 'SYS',
+                  message: `model -> ${modelId}`,
+                },
+              ],
+            })),
+          };
+        }),
+
+      setSessionPlannerModel: (plannerModel, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              plannerModel,
+            })),
+          };
+        }),
+
+      setSessionExecutorModel: (executorModel, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              executorModel,
+            })),
+          };
+        }),
+
+      setSessionThinkingLevel: (thinkingLevel, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              thinkingLevel,
+            })),
+          };
+        }),
+
+      cycleSessionThinkingLevel: (sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          const order: ThinkingLevel[] = ['low', 'medium', 'high'];
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              thinkingLevel: order[(order.indexOf(sess.thinkingLevel) + 1) % order.length],
+            })),
+          };
+        }),
+
+      toggleSessionSwarm: (sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              swarmEnabled: !sess.swarmEnabled,
+            })),
+          };
+        }),
+
+      setSessionAgentState: (agentState, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          const existing = s.sessions.find((sess) => sess.id === targetId);
+          if (!existing || existing.agentState === agentState) return s;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              agentState,
+            })),
+          };
+        }),
+
+      appendSessionMessage: (role, content, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          const msg: FeedMessage = {
+            id: makeId('msg'),
+            role,
+            content,
+            timestamp: formatTimestamp(),
+          };
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => {
+              const shouldRename =
+                role === 'user' &&
+                (sess.title === 'New chat' || sess.title.startsWith('New Chat'));
+              return {
+                ...sess,
+                title: shouldRename
+                  ? content.slice(0, 28) + (content.length > 28 ? '…' : '')
+                  : sess.title,
+                updatedAt: 'Just now',
+                messages: [...sess.messages.slice(-49), msg],
+              };
+            }),
+          };
+        }),
+
+      appendToLastAssistantMessage: (chunk, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => {
+              if (sess.messages.length === 0) return sess;
+              const lastIdx = sess.messages.length - 1;
+              const last = sess.messages[lastIdx];
+              if (last.role !== 'assistant') return sess;
+              const nextMessages = [...sess.messages];
+              nextMessages[lastIdx] = { ...last, content: last.content + chunk };
+              return { ...sess, messages: nextMessages };
+            }),
+          };
+        }),
+
+      upsertSessionStep: (step, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => {
+              const idx = sess.steps.findIndex((st) => st.id === step.id);
+              const nextSteps =
+                idx === -1
+                  ? [...sess.steps, step]
+                  : sess.steps.map((st, i) => (i === idx ? { ...st, ...step } : st));
+              return { ...sess, steps: boundSteps(nextSteps) };
+            }),
+          };
+        }),
+
+      appendSessionThoughtChunk: (stepId, chunk, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              steps: sess.steps.map((st) =>
+                st.id === stepId
+                  ? {
+                      ...st,
+                      thoughtBuffer: (st.thoughtBuffer + chunk).slice(-MAX_THOUGHT_CHARS * 2),
+                      durationMs: Date.now() - st.startedAt,
+                    }
+                  : st
+              ),
+            })),
+          };
+        }),
+
+      upsertSessionWorker: (stepId, worker, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              steps: sess.steps.map((st) => {
+                if (st.id !== stepId) return st;
+                const idx = st.workers.findIndex((w) => w.id === worker.id);
+                const workers =
+                  idx === -1
+                    ? [...st.workers, worker]
+                    : st.workers.map((w, i) => (i === idx ? { ...w, ...worker } : w));
+                return { ...st, workers, durationMs: Date.now() - st.startedAt };
+              }),
+            })),
+          };
+        }),
+
+      updateSessionStepStatus: (stepId, status, durationMs, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              steps: sess.steps.map((st) =>
+                st.id === stepId
+                  ? { ...st, status, durationMs: durationMs ?? Date.now() - st.startedAt }
+                  : st
+              ),
+            })),
+          };
+        }),
+
+      enqueueSessionApproval: (approval, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => {
+              const queue = [...(sess.pendingApprovals ?? []), approval];
+              return {
+                ...sess,
+                pendingApprovals: queue,
+                pendingApproval: queue[0] ?? null,
+                agentState: 'APPROVAL_GATE',
+              };
+            }),
+          };
+        }),
+
+      clearSessionApprovals: (sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          const existing = s.sessions.find((sess) => sess.id === targetId);
+          if (
+            !existing ||
+            (existing.pendingApproval === null && existing.pendingApprovals.length === 0)
+          ) {
+            return s;
+          }
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              pendingApproval: null,
+              pendingApprovals: [],
+            })),
+          };
+        }),
+
+      resolveSessionApproval: (decision, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => {
+              const queue = sess.pendingApprovals ?? [];
+              const pending = queue[0] ?? sess.pendingApproval;
+              const remaining = queue.slice(1);
+              const logEntry: RunLogEntry = {
+                id: makeId('log'),
+                timestamp: formatTimestamp(),
+                tag: 'GATE',
+                message: pending
+                  ? `${decision.toUpperCase()} · ${pending.id} (${pending.title})`
+                  : `${decision.toUpperCase()} · permission gate cleared`,
+              };
+              const nextState: AgentState =
+                remaining.length > 0
+                  ? 'APPROVAL_GATE'
+                  : decision === 'approved'
+                    ? 'TOOL_ACTIVE'
+                    : 'THINKING';
+              return {
+                ...sess,
+                pendingApprovals: remaining,
+                pendingApproval: remaining[0] ?? null,
+                agentState: nextState,
+                updatedAt: 'Just now',
+                runLog: [...sess.runLog.slice(-(MAX_RUN_LOG - 1)), logEntry],
+              };
+            }),
+          };
+        }),
+
+      forceResetSession: (sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              agentState: 'IDLE',
+              pendingApproval: null,
+              pendingApprovals: [],
+              steps: sess.steps.map((st) => ({
+                ...st,
+                status: st.status === 'running' ? 'done' : st.status,
+                durationMs:
+                  st.status === 'running' ? Date.now() - st.startedAt : st.durationMs,
+                workers: st.workers.map((w) =>
+                  w.status === 'running'
+                    ? {
+                        ...w,
+                        status: 'rejected' as StepStatus,
+                        durationMs: Date.now() - w.startedAt,
+                      }
+                    : w
+                ),
+              })),
+            })),
+          };
+        }),
+
+      appendSessionRunLog: (tag, message, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              runLog: [
+                ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
+                {
+                  id: makeId('log'),
+                  timestamp: formatTimestamp(),
+                  tag,
+                  message,
+                },
+              ],
+            })),
+          };
+        }),
+
+      setSessionActiveDiff: (activeDiff, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              activeDiff,
+            })),
+          };
+        }),
+
+      addSessionTokens: (delta, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              tokenUsage: {
+                inputTokens: sess.tokenUsage.inputTokens + (delta.inputTokens ?? 0),
+                outputTokens: sess.tokenUsage.outputTokens + (delta.outputTokens ?? 0),
+                thinkingTokens:
+                  sess.tokenUsage.thinkingTokens + (delta.thinkingTokens ?? 0),
+                cachedTokens: sess.tokenUsage.cachedTokens + (delta.cachedTokens ?? 0),
+                requests: sess.tokenUsage.requests + (delta.requests ?? 0),
+                toolCalls: sess.tokenUsage.toolCalls + (delta.toolCalls ?? 0),
+                activeTimeMs: sess.tokenUsage.activeTimeMs + (delta.activeTimeMs ?? 0),
+              },
+            })),
+          };
+        }),
+
+      reconcileSessionTokens: (subtractEstimated, addAuthoritative, sessionId) =>
+        set((s) => {
+          const targetId = sessionId ?? s.activeSessionId;
+          return {
+            sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+              ...sess,
+              tokenUsage: {
+                ...sess.tokenUsage,
+                inputTokens: Math.max(
+                  0,
+                  sess.tokenUsage.inputTokens -
+                    (subtractEstimated.inputTokens ?? 0) +
+                    (addAuthoritative.inputTokens ?? 0)
+                ),
+                outputTokens: Math.max(
+                  0,
+                  sess.tokenUsage.outputTokens -
+                    (subtractEstimated.outputTokens ?? 0) +
+                    (addAuthoritative.outputTokens ?? 0)
+                ),
+                thinkingTokens: Math.max(
+                  0,
+                  sess.tokenUsage.thinkingTokens -
+                    (subtractEstimated.thinkingTokens ?? 0) +
+                    (addAuthoritative.thinkingTokens ?? 0)
+                ),
+                cachedTokens:
+                  sess.tokenUsage.cachedTokens + (addAuthoritative.cachedTokens ?? 0),
+              },
+            })),
+          };
+        }),
+
+      resetUsageStats: () =>
+        set((s) => ({
+          sessions: s.sessions.map((sess) => ({
+            ...sess,
+            tokenUsage: emptyUsage(),
           })),
         })),
-      };
-    }),
-
-  appendSessionRunLog: (tag, message, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          runLog: [
-            ...sess.runLog.slice(-(MAX_RUN_LOG - 1)),
-            {
-              id: `log-${++logSeq}`,
-              timestamp: formatTimestamp(),
-              tag,
-              message,
-            },
-          ],
-        })),
-      };
-    }),
-
-  setSessionActiveDiff: (activeDiff, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          activeDiff,
-        })),
-      };
-    }),
-
-  addSessionTokens: (delta, sessionId) =>
-    set((s) => {
-      const targetId = sessionId ?? s.activeSessionId;
-      return {
-        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
-          ...sess,
-          tokenUsage: {
-            inputTokens: sess.tokenUsage.inputTokens + (delta.inputTokens ?? 0),
-            outputTokens: sess.tokenUsage.outputTokens + (delta.outputTokens ?? 0),
-            thinkingTokens:
-              sess.tokenUsage.thinkingTokens + (delta.thinkingTokens ?? 0),
-            cachedTokens: sess.tokenUsage.cachedTokens + (delta.cachedTokens ?? 0),
-            requests: sess.tokenUsage.requests + (delta.requests ?? 0),
-            toolCalls: sess.tokenUsage.toolCalls + (delta.toolCalls ?? 0),
-            activeTimeMs: sess.tokenUsage.activeTimeMs + (delta.activeTimeMs ?? 0),
-          },
-        })),
-      };
-    }),
-
-  resetUsageStats: () =>
-    set((s) => ({
-      sessions: s.sessions.map((sess) => ({
-        ...sess,
-        tokenUsage: {
-          inputTokens: 0,
-          outputTokens: 0,
-          thinkingTokens: 0,
-          cachedTokens: 0,
-          requests: 0,
-          toolCalls: 0,
-          activeTimeMs: 0,
-        },
-      })),
-    })),
     }),
     {
       name: 'agy-desktop-store-v1',
+      version: 3,
+      storage: createJSONStorage(() => debouncedStateStorage),
+      migrate: (persistedState: unknown, version: number) => {
+        const state = (persistedState ?? {}) as Partial<TelemetryState>;
+        if (version < 2 && Array.isArray(state.mcpServers)) {
+          const placeholderIds = new Set([
+            'blender-mcp',
+            'filesystem',
+            'git',
+            'browser-cdp',
+            'vercel-deploy',
+          ]);
+          state.mcpServers = state.mcpServers
+            .filter((srv) => srv.id !== 'browser-cdp')
+            .map((srv) =>
+              placeholderIds.has(srv.id) ? { ...srv, enabled: false } : srv
+            );
+        }
+        if (version < 3 && Array.isArray(state.sessions)) {
+          state.sessions = state.sessions.map((sess) => ({
+            ...sess,
+            pendingApprovals: [],
+            pendingApproval: null,
+          }));
+        }
+        return state;
+      },
       partialize: (state) => ({
         sessions: state.sessions,
         activeSessionId: state.activeSessionId,

@@ -7,7 +7,11 @@ const svgPath = path.join(root, 'public', 'favicon.svg');
 const buildDir = path.join(root, 'build');
 fs.mkdirSync(buildDir, { recursive: true });
 
-const svgBuffer = fs.readFileSync(svgPath);
+// Brighten the neutral rim slightly for Windows taskbar legibility
+const svgSource = fs
+  .readFileSync(svgPath, 'utf8')
+  .replace('rgba(255, 255, 255, 0.22)', 'rgba(255, 255, 255, 0.45)');
+const svgBuffer = Buffer.from(svgSource, 'utf8');
 
 // 1. High-resolution 512x512 PNG
 const png512 = await sharp(svgBuffer, { density: 512 })

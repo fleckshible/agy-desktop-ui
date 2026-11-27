@@ -22,6 +22,7 @@ export function App() {
 
   const activeTab = useTelemetryStore((s) => s.activeTab);
   const ambientCoreEnabled = useTelemetryStore((s) => s.ambientCoreEnabled);
+  const inspectorOpen = useTelemetryStore((s) => s.inspectorOpen);
 
   // Hydrate dynamic default workspace path & check agy CLI when running inside Electron
   useEffect(() => {
@@ -36,7 +37,7 @@ export function App() {
       }
     });
 
-    void api.checkAgyInstalled().then((res) => {
+    void api.checkAgyInstalled(false).then((res) => {
       useTelemetryStore.getState().setAgyStatus(res.installed, res.version);
     });
 
@@ -62,9 +63,10 @@ export function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Global Y / N shortcuts for active chat's Approval Gate
+  // Guarded Y / N shortcuts for active chat's Approval Gate
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -75,6 +77,7 @@ export function App() {
         return;
       }
       const store = useTelemetryStore.getState();
+      if (store.activeTab !== 'chat') return;
       const activeSess = getActiveSession(store);
       if (!activeSess.pendingApproval) return;
       if (e.key === 'y' || e.key === 'Y') {
@@ -91,13 +94,12 @@ export function App() {
 
   return (
     <main className="viewport-shell">
-      {/* Minimalist vaalentin-style WebGL Scene (z-index: 0) */}
-      <div
-        className="ambient-webgl-wrapper"
-        style={{ opacity: ambientCoreEnabled ? 0.72 : 0 }}
-      >
-        <MinimalWebGLCanvas />
-      </div>
+      {/* Unmount WebGL completely when disabled to save GPU/battery */}
+      {ambientCoreEnabled && (
+        <div className="ambient-webgl-wrapper" style={{ opacity: 0.72 }}>
+          <MinimalWebGLCanvas />
+        </div>
+      )}
 
       {/* Symmetrical Gemini Dark Desktop Shell (z-index: 10) */}
       <div className="gm-app">
@@ -113,7 +115,8 @@ export function App() {
           {activeTab === 'settings' && <SettingsView />}
         </div>
 
-        <InspectorDrawer />
+        {/* Unmount InspectorDrawer completely when closed */}
+        {inspectorOpen && <InspectorDrawer />}
       </div>
     </main>
   );

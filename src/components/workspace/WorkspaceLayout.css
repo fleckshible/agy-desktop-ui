@@ -2539,3 +2539,195 @@
   color: var(--text-tertiary);
   flex-shrink: 0;
 }
+
+/* ============================================================================
+ * Inline ACP Error Card (Neutral Matte Charcoal + Muted Red/Amber Indicator)
+ * ============================================================================ */
+
+.gm-error-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1px solid rgba(242, 139, 130, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gm-error-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gm-error-card__icon {
+  color: var(--status-red);
+  flex-shrink: 0;
+}
+
+.gm-error-card__title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.gm-error-card__time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.gm-error-card__body {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ============================================================================
+ * v1.1.0 Refinements: Links, Copy-Paste Selection, Live Timers & Titlebar Clearance
+ * ============================================================================ */
+
+/* High-contrast light blue Markdown links (identical for :visited) */
+.gm-prose a,
+.gm-prose a:visited,
+.gm-md-link,
+.gm-md-link:visited {
+  color: #8ab4f8;
+  text-decoration: underline;
+  text-decoration-color: rgba(138, 180, 248, 0.45);
+  text-underline-offset: 2px;
+}
+
+.gm-prose a:hover,
+.gm-md-link:hover {
+  color: #aecbfa;
+  text-decoration-color: rgba(174, 203, 250, 0.85);
+}
+
+.gm-md-file-ref {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-hover);
+  color: #c4c7c5;
+  font-size: 12.5px;
+}
+
+/* Effortless text selection / copy-paste across chat & inspector */
+.gm-msg-user,
+.gm-msg-agent,
+.gm-prose,
+.gm-prose *,
+.gm-inline-code,
+.gm-codeblock__pre,
+.gm-codeblock__pre code,
+.gm-trace__body,
+.gm-trace__thought,
+.gm-error-card__body,
+.gm-live-progress__label,
+.gm-live-progress__tail,
+.gm-drawer-worker-card,
+.gm-drawer-logs,
+.gm-diff-lines {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Live ticking timer & collapsible output tail */
+.gm-live-progress__timer {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.gm-live-progress__item-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gm-live-progress__tail-wrap {
+  padding-left: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gm-live-progress__tail-toggle {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gm-live-progress__tail-toggle:hover {
+  color: var(--text-primary);
+}
+
+.gm-live-progress__tail {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 96px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.gm-approval-queue {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Inspector Tasks Active / Completed grouping */
+.gm-inspector-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.gm-inspector-group__title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.gm-drawer-worker-card--running {
+  border-color: var(--border-hover);
+}
+
+.gm-drawer-worker-card__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Prevent Inspector Close (X) from colliding with Windows titleBarOverlay Close (X) */
+.is-electron .gm-inspector-pane__inner {
+  padding-top: 38px;
+}

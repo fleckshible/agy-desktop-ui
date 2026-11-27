@@ -38,6 +38,20 @@ pre,
   font-variant-numeric: tabular-nums;
 }
 
+/* Override default browser dark-purple visited link styling globally */
+a,
+a:visited {
+  color: #8ab4f8;
+  text-decoration: underline;
+  text-decoration-color: rgba(138, 180, 248, 0.45);
+  text-underline-offset: 2px;
+}
+
+a:hover {
+  color: #aecbfa;
+  text-decoration-color: rgba(174, 203, 250, 0.8);
+}
+
 .viewport-shell {
   position: relative;
   width: 100%;

@@ -2,14 +2,17 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  AlertCircle,
   ArrowUp,
   Check,
   ChevronDown,
@@ -39,6 +42,14 @@ import {
   type ThinkingLevel,
 } from '../../store/useTelemetryStore';
 import { liveAcpClient } from '../../engine/LiveAcpClient';
+
+function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}m ${String(rem).padStart(2, '0')}s`;
+}
 
 function CodeBlock({
   language,
@@ -102,6 +113,45 @@ function CodeBlock({
   );
 }
 
+// Lifted outside render so memo(MessageItem) stays stable
+const MARKDOWN_COMPONENTS: Components = {
+  code({ className, children, ...props }) {
+    const match = /language-(\w+)/.exec(className || '');
+    const raw = String(children).replace(/\n$/, '');
+    if (match || raw.includes('\n')) {
+      return <CodeBlock language={match ? match[1] : 'text'} code={raw} />;
+    }
+    return (
+      <code className="gm-inline-code font-mono" {...props}>
+        {children}
+      </code>
+    );
+  },
+  a({ href, children, ...props }) {
+    const url = typeof href === 'string' ? href : '';
+    const isExternal = /^https?:\/\//i.test(url);
+    if (isExternal) {
+      return (
+        <a
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          className="gm-md-link"
+          {...props}
+        >
+          {children}
+        </a>
+      );
+    }
+    // Render local file references cleanly without navigating the Electron window
+    return (
+      <span className="gm-md-file-ref font-mono" title={url || undefined}>
+        {children}
+      </span>
+    );
+  },
+};
+
 function QuietTraceRow({ steps }: { steps: StepItem[] }) {
   const [expanded, setExpanded] = useState(false);
   const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
@@ -157,7 +207,11 @@ function QuietTraceRow({ steps }: { steps: StepItem[] }) {
                     >
                       <span>{w.label}</span>
                       <span>
-                        {w.durationMs > 0 ? `${w.durationMs}ms` : w.status}
+                        {w.durationMs >= 1000
+                          ? formatElapsed(w.durationMs)
+                          : w.durationMs > 0
+                            ? `${w.durationMs}ms`
+                            : w.status}
                       </span>
                     </button>
                   ))}
@@ -179,11 +233,22 @@ function LiveProgressFeed({
   steps: StepItem[];
 }) {
   const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showTail, setShowTail] = useState(true);
 
-  // Gather active and recently completed tool calls from the latest steps
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const recentSteps = steps.slice(-2);
   const allWorkers = recentSteps.flatMap((st) => st.workers);
   const activeWorker = [...allWorkers].reverse().find((w) => w.status === 'running');
+  const latestStep = recentSteps[recentSteps.length - 1];
+  const turnStart = activeWorker?.startedAt ?? latestStep?.startedAt ?? nowMs;
+  const elapsedLabel = formatElapsed(nowMs - turnStart);
+
   const currentLabel = activeWorker
     ? activeWorker.label
     : agentState === 'TOOL_ACTIVE'
@@ -195,35 +260,56 @@ function LiveProgressFeed({
       <div className="gm-live-progress__head">
         <span className="gm-live-progress__dot" />
         <span className="gm-live-progress__label">{currentLabel}</span>
+        <span className="gm-live-progress__timer font-mono">{elapsedLabel}</span>
       </div>
 
       {allWorkers.length > 0 && (
         <div className="gm-live-progress__list">
           {allWorkers.slice(-6).map((w) => (
-            <button
-              key={w.id}
-              type="button"
-              className="gm-live-progress__item font-mono"
-              onClick={() => openInspectorTab('tasks')}
-            >
-              <span className="gm-live-progress__item-left">
-                {w.status === 'running' ? (
-                  <Loader2 size={13} strokeWidth={1.75} className="gm-spin-icon" />
-                ) : w.status === 'done' ? (
-                  <Check size={13} strokeWidth={1.75} className="gm-mono-icon" />
-                ) : (
-                  <X size={13} strokeWidth={1.75} className="gm-live-progress__muted-icon" />
-                )}
-                <span className="gm-live-progress__item-name">{w.label}</span>
-              </span>
-              <span className="gm-live-progress__item-meta">
-                {w.status === 'running'
-                  ? 'running'
-                  : w.durationMs > 0
-                    ? `${w.durationMs}ms`
-                    : w.status}
-              </span>
-            </button>
+            <div key={w.id} className="gm-live-progress__item-wrap">
+              <button
+                type="button"
+                className="gm-live-progress__item font-mono"
+                onClick={() => openInspectorTab('tasks')}
+              >
+                <span className="gm-live-progress__item-left">
+                  {w.status === 'running' ? (
+                    <Loader2 size={13} strokeWidth={1.75} className="gm-spin-icon" />
+                  ) : w.status === 'done' ? (
+                    <Check size={13} strokeWidth={1.75} className="gm-mono-icon" />
+                  ) : (
+                    <X size={13} strokeWidth={1.75} className="gm-live-progress__muted-icon" />
+                  )}
+                  <span className="gm-live-progress__item-name">{w.label}</span>
+                </span>
+                <span className="gm-live-progress__item-meta">
+                  {w.status === 'running'
+                    ? formatElapsed(nowMs - w.startedAt)
+                    : w.durationMs >= 1000
+                      ? formatElapsed(w.durationMs)
+                      : w.durationMs > 0
+                        ? `${w.durationMs}ms`
+                        : w.status}
+                </span>
+              </button>
+
+              {w.outputTail && (
+                <div className="gm-live-progress__tail-wrap">
+                  <button
+                    type="button"
+                    className="gm-live-progress__tail-toggle"
+                    onClick={() => setShowTail((v) => !v)}
+                  >
+                    {showTail ? 'Hide output' : 'Show output'}
+                  </button>
+                  {showTail && (
+                    <pre className="gm-live-progress__tail font-mono">
+                      {w.outputTail}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
           ))}
         </div>
       )}
@@ -236,6 +322,7 @@ interface MessageItemProps {
   showTrace: boolean;
   traceSteps: StepItem[];
   copied: boolean;
+  disableRegenerate: boolean;
   onCopy: (id: string, text: string) => void;
   onInspectDiff: () => void;
   onRegenerate: () => void;
@@ -246,6 +333,7 @@ const MessageItem = memo(function MessageItem({
   showTrace,
   traceSteps,
   copied,
+  disableRegenerate,
   onCopy,
   onInspectDiff,
   onRegenerate,
@@ -258,6 +346,19 @@ const MessageItem = memo(function MessageItem({
     );
   }
 
+  if (msg.role === 'error') {
+    return (
+      <div className="gm-error-card" role="alert">
+        <div className="gm-error-card__head">
+          <AlertCircle size={15} strokeWidth={1.75} className="gm-error-card__icon" />
+          <span className="gm-error-card__title">ACP Error</span>
+          <span className="gm-error-card__time font-mono">{msg.timestamp}</span>
+        </div>
+        <pre className="gm-error-card__body font-mono">{msg.content}</pre>
+      </div>
+    );
+  }
+
   return (
     <article className="gm-msg-agent">
       {showTrace && traceSteps.length > 0 && <QuietTraceRow steps={traceSteps} />}
@@ -265,22 +366,7 @@ const MessageItem = memo(function MessageItem({
       <div className="gm-prose">
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
-          components={{
-            code({ className, children, ...props }) {
-              const match = /language-(\w+)/.exec(className || '');
-              const raw = String(children).replace(/\n$/, '');
-              if (match || raw.includes('\n')) {
-                return (
-                  <CodeBlock language={match ? match[1] : 'text'} code={raw} />
-                );
-              }
-              return (
-                <code className="gm-inline-code font-mono" {...props}>
-                  {children}
-                </code>
-              );
-            },
-          }}
+          components={MARKDOWN_COMPONENTS}
         >
           {msg.content}
         </ReactMarkdown>
@@ -314,7 +400,8 @@ const MessageItem = memo(function MessageItem({
           type="button"
           className="gm-reply-action"
           onClick={onRegenerate}
-          title="Regenerate"
+          disabled={disableRegenerate}
+          title={disableRegenerate ? 'Wait for current run to finish' : 'Regenerate'}
           aria-label="Regenerate"
         >
           <RotateCcw size={15} strokeWidth={1.75} />
@@ -339,9 +426,7 @@ export function MainWorkspace() {
   const setAgyStatus = useTelemetryStore((s) => s.setAgyStatus);
   const recentPaths = useTelemetryStore((s) => s.recentPaths);
   const mcpServers = useTelemetryStore((s) => s.mcpServers);
-  const extensions = useTelemetryStore((s) => s.extensions);
   const toggleMcpServer = useTelemetryStore((s) => s.toggleMcpServer);
-  const toggleExtension = useTelemetryStore((s) => s.toggleExtension);
   const setSessionModel = useTelemetryStore((s) => s.setSessionModel);
   const setSessionPlannerModel = useTelemetryStore((s) => s.setSessionPlannerModel);
   const setSessionExecutorModel = useTelemetryStore((s) => s.setSessionExecutorModel);
@@ -359,22 +444,13 @@ export function MainWorkspace() {
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [checkingAgy, setCheckingAgy] = useState(false);
 
-  const handleRetryAgyCheck = async () => {
-    if (!window.electronAPI || checkingAgy) return;
-    setCheckingAgy(true);
-    try {
-      const res = await window.electronAPI.checkAgyInstalled();
-      setAgyStatus(res.installed, res.version);
-    } finally {
-      setCheckingAgy(false);
-    }
-  };
-
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const feedScrollRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const toolsRef = useRef<HTMLDivElement | null>(null);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const pathRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const {
     id: sessionId,
@@ -382,6 +458,7 @@ export function MainWorkspace() {
     steps,
     agentState,
     pendingApproval,
+    pendingApprovals,
     selectedModel,
     plannerModel,
     executorModel,
@@ -390,14 +467,41 @@ export function MainWorkspace() {
   } = activeSession;
 
   const isRunning = agentState === 'THINKING' || agentState === 'TOOL_ACTIVE';
+  const isBlocked = isRunning || agentState === 'APPROVAL_GATE';
+
+  // Stable slice for memo(MessageItem)
+  const lastTraceSteps = useMemo(
+    () => (steps.length > 0 ? steps.slice(-4) : EMPTY_STEPS),
+    [steps]
+  );
+
+  const handleRetryAgyCheck = async () => {
+    if (!window.electronAPI || checkingAgy) return;
+    setCheckingAgy(true);
+    try {
+      // Pass refreshEnv=true to re-read Windows Registry PATH
+      const res = await window.electronAPI.checkAgyInstalled(true);
+      setAgyStatus(res.installed, res.version);
+    } finally {
+      setCheckingAgy(false);
+    }
+  };
 
   useEffect(() => {
     setPathDraft(workspacePath);
   }, [sessionId, workspacePath]);
 
+  // Smart auto-scroll: pause if user scrolled up or has an active text selection
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [sessionId, messages.length, steps.length, pendingApproval?.id]);
+    if (window.getSelection()?.toString()) return;
+    const scroller = feedScrollRef.current;
+    if (scroller) {
+      const distFromBottom =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      if (distFromBottom > 90) return;
+    }
+    feedEndRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, [sessionId, messages.length, steps.length, pendingApproval?.id, agentState]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -413,13 +517,26 @@ export function MainWorkspace() {
       if (modelRef.current && !modelRef.current.contains(target)) setModelOpen(false);
       if (pathRef.current && !pathRef.current.contains(target)) setPathOpen(false);
     };
+    const onGlobalKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (toolsOpen || modelOpen || pathOpen) {
+          setToolsOpen(false);
+          setModelOpen(false);
+          setPathOpen(false);
+        }
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
+    window.addEventListener('keydown', onGlobalKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onGlobalKey);
+    };
+  }, [toolsOpen, modelOpen, pathOpen]);
 
   const dispatchPrompt = (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed || isBlocked) return;
     liveAcpClient.sendPrompt(sessionId, trimmed);
   };
 
@@ -429,6 +546,7 @@ export function MainWorkspace() {
       liveAcpClient.stopChat(sessionId);
       return;
     }
+    if (agentState === 'APPROVAL_GATE') return;
     const trimmed = prompt.trim();
     if (!trimmed) return;
     const finalPrompt =
@@ -443,7 +561,7 @@ export function MainWorkspace() {
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isRunning && prompt.trim()) {
+      if (!isBlocked && prompt.trim()) {
         const finalPrompt =
           attachments.length > 0
             ? `${prompt.trim()}\n\n[Attached: ${attachments.join(', ')}]`
@@ -453,8 +571,16 @@ export function MainWorkspace() {
         setAttachments([]);
       }
     } else if (e.key === 'Escape') {
-      setPrompt('');
-      liveAcpClient.stopChat(sessionId);
+      if (toolsOpen || modelOpen || pathOpen) {
+        setToolsOpen(false);
+        setModelOpen(false);
+        setPathOpen(false);
+        return;
+      }
+      // Only cancel when actively running; never wipe the user's draft or kill idle processes
+      if (isRunning) {
+        liveAcpClient.stopChat(sessionId);
+      }
     }
   };
 
@@ -462,17 +588,36 @@ export function MainWorkspace() {
     liveAcpClient.replyPermission(sessionId, decision);
   };
 
-  const handleAttach = () => {
-    const samples = [
-      'src/components/MinimalWebGLCanvas.tsx',
-      'server/acp-bridge.ts',
-      'src/store/useTelemetryStore.ts',
-    ];
-    const next = samples[attachments.length % samples.length];
-    if (!attachments.includes(next)) {
-      setAttachments((prev) => [...prev, next]);
-      appendSessionRunLog('SYS', `attached context: ${next}`, sessionId);
+  const handleAttach = async () => {
+    if (window.electronAPI?.pickFiles) {
+      const picked = await window.electronAPI.pickFiles(workspacePath);
+      if (picked.length > 0) {
+        setAttachments((prev) => {
+          const merged = [...prev];
+          for (const f of picked) {
+            if (!merged.includes(f)) merged.push(f);
+          }
+          return merged;
+        });
+        appendSessionRunLog('SYS', `attached ${picked.length} file(s)`, sessionId);
+      }
+      return;
     }
+    fileInputRef.current?.click();
+  };
+
+  const handleBrowserFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const names = Array.from(files).map((f) => f.name);
+    setAttachments((prev) => {
+      const merged = [...prev];
+      for (const n of names) {
+        if (!merged.includes(n)) merged.push(n);
+      }
+      return merged;
+    });
+    e.target.value = '';
   };
 
   const handleCopyReply = useCallback((id: string, text: string) => {
@@ -488,7 +633,8 @@ export function MainWorkspace() {
   const handleRegenerate = useCallback(() => {
     const store = useTelemetryStore.getState();
     const sess = store.sessions.find((s) => s.id === sessionId);
-    const lastUser = sess ? [...sess.messages].reverse().find((m) => m.role === 'user') : undefined;
+    if (!sess || sess.agentState !== 'IDLE') return;
+    const lastUser = [...sess.messages].reverse().find((m) => m.role === 'user');
     if (lastUser?.content) {
       liveAcpClient.sendPrompt(sessionId, lastUser.content);
     }
@@ -516,7 +662,7 @@ export function MainWorkspace() {
 
   return (
     <section className="gm-chat-view" aria-label="Chat workspace">
-      <div className="gm-feed-scroll">
+      <div className="gm-feed-scroll" ref={feedScrollRef}>
         <div className="gm-feed-column">
           {/* Missing agy CLI Banner */}
           {agyInstalled === false && (
@@ -525,7 +671,7 @@ export function MainWorkspace() {
                 <Terminal size={16} strokeWidth={1.75} className="gm-mono-icon" />
                 <span>
                   <code>agy</code> CLI was not found on <code>PATH</code>. Install{' '}
-                  <code>agy</code> and restart or retry to connect live sessions.
+                  <code>agy</code> and click Retry to refresh your system PATH.
                 </span>
               </div>
               <button
@@ -567,8 +713,9 @@ export function MainWorkspace() {
                 key={msg.id}
                 msg={msg}
                 showTrace={showTrace}
-                traceSteps={showTrace ? steps.slice(-4) : EMPTY_STEPS}
+                traceSteps={showTrace ? lastTraceSteps : EMPTY_STEPS}
                 copied={copiedMsgId === msg.id}
+                disableRegenerate={isBlocked}
                 onCopy={handleCopyReply}
                 onInspectDiff={handleInspectDiff}
                 onRegenerate={handleRegenerate}
@@ -576,12 +723,12 @@ export function MainWorkspace() {
             );
           })}
 
-          {/* Live CLI-style inline progress feed while actively running */}
+          {/* Live CLI-style inline progress & background task feed while running */}
           {isRunning && (
             <LiveProgressFeed agentState={agentState} steps={steps} />
           )}
 
-          {/* Clean Matte-Charcoal Inline Approval Gate */}
+          {/* Clean Matte-Charcoal Inline Approval Gate (FIFO queue) */}
           {pendingApproval && (
             <div className="gm-approval-card" role="alertdialog" aria-label="Approval required">
               <div className="gm-approval-card__head">
@@ -590,6 +737,11 @@ export function MainWorkspace() {
                   <span className="gm-approval-card__title">
                     {pendingApproval.title}
                   </span>
+                  {pendingApprovals.length > 1 && (
+                    <span className="gm-approval-queue font-mono">
+                      +{pendingApprovals.length - 1} queued
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -631,6 +783,14 @@ export function MainWorkspace() {
       {/* Floating Bottom Composer */}
       <div className="gm-composer-dock">
         <form className="gm-composer" onSubmit={handleSubmit}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={handleBrowserFileSelect}
+          />
+
           {attachments.length > 0 && (
             <div className="gm-composer__attachments">
               {attachments.map((file) => (
@@ -659,19 +819,23 @@ export function MainWorkspace() {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask agy..."
+            placeholder={
+              agentState === 'APPROVAL_GATE'
+                ? 'Approve or reject the pending action above…'
+                : 'Ask agy...'
+            }
             aria-label="Ask agy"
           />
 
           <div className="gm-composer__toolbar">
-            {/* Left: monochrome + attach and Tools/Plugins icon */}
+            {/* Left: monochrome + attach and MCP icon */}
             <div className="gm-composer__left">
               <button
                 type="button"
                 className="gm-icon-btn"
-                onClick={handleAttach}
-                title="Attach workspace file"
-                aria-label="Attach workspace file"
+                onClick={() => void handleAttach()}
+                title="Attach workspace files"
+                aria-label="Attach workspace files"
               >
                 <Plus size={18} strokeWidth={1.75} />
               </button>
@@ -681,8 +845,8 @@ export function MainWorkspace() {
                   type="button"
                   className={`gm-icon-btn ${toolsOpen ? 'gm-icon-btn--active' : ''}`}
                   onClick={() => setToolsOpen((v) => !v)}
-                  title="Tools & MCP"
-                  aria-label="Tools & MCP"
+                  title="MCP Servers"
+                  aria-label="MCP Servers"
                   aria-expanded={toolsOpen}
                 >
                   <LayoutGrid size={17} strokeWidth={1.75} />
@@ -690,7 +854,7 @@ export function MainWorkspace() {
 
                 {toolsOpen && (
                   <div className="gm-popover gm-popover--up gm-tools-menu">
-                    <div className="gm-popover__title">MCP Servers</div>
+                    <div className="gm-popover__title">Extra MCP Servers</div>
                     {mcpServers.map((srv) => (
                       <button
                         key={srv.id}
@@ -708,31 +872,12 @@ export function MainWorkspace() {
                         </span>
                       </button>
                     ))}
-                    <div className="gm-popover__divider" />
-                    <div className="gm-popover__title">Plugins</div>
-                    {extensions.slice(0, 3).map((ext) => (
-                      <button
-                        key={ext.id}
-                        type="button"
-                        className="gm-tools-menu__row"
-                        onClick={() => toggleExtension(ext.id)}
-                      >
-                        <span>{ext.name}</span>
-                        <span
-                          className={`gm-mini-switch ${
-                            ext.enabled ? 'gm-mini-switch--on' : ''
-                          }`}
-                        >
-                          <span className="gm-mini-switch__dot" />
-                        </span>
-                      </button>
-                    ))}
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Right: Uncolored inline Model + Effort dropdown & solid #4A72F5 Send button */}
+            {/* Right: Model display selector & solid #4A72F5 Send button */}
             <div className="gm-composer__right">
               <div className="gm-popover-anchor" ref={modelRef}>
                 <button
@@ -747,7 +892,9 @@ export function MainWorkspace() {
 
                 {modelOpen && (
                   <div className="gm-popover gm-popover--up gm-popover--right gm-model-menu">
-                    <div className="gm-popover__title">Model</div>
+                    <div className="gm-popover__title">
+                      Model Preference (local label)
+                    </div>
                     {MODEL_CATALOG.map((m) => {
                       const active = m.id === selectedModel;
                       return (
@@ -833,9 +980,11 @@ export function MainWorkspace() {
               <button
                 type="submit"
                 className={`gm-send-btn ${isRunning ? 'gm-send-btn--stop' : ''}`}
-                disabled={!isRunning && !prompt.trim()}
-                title={isRunning ? 'Stop (Esc)' : 'Send (Enter)'}
-                aria-label={isRunning ? 'Stop' : 'Send'}
+                disabled={
+                  agentState === 'APPROVAL_GATE' || (!isRunning && !prompt.trim())
+                }
+                title={isRunning ? 'Cancel turn (Esc)' : 'Send (Enter)'}
+                aria-label={isRunning ? 'Cancel turn' : 'Send'}
               >
                 {isRunning ? (
                   <Square size={14} strokeWidth={1.75} />
@@ -869,6 +1018,19 @@ export function MainWorkspace() {
                   onChange={(e) => setPathDraft(e.target.value)}
                   placeholder="Enter folder path..."
                 />
+                {window.electronAPI && (
+                  <button
+                    type="button"
+                    className="gm-neutral-btn gm-browse-btn"
+                    onClick={async () => {
+                      const picked = await window.electronAPI?.pickFolder(pathDraft);
+                      if (picked) setPathDraft(picked);
+                    }}
+                    title="Browse for folder"
+                  >
+                    <FolderOpen size={14} strokeWidth={1.75} />
+                  </button>
+                )}
                 <button type="submit" className="gm-neutral-btn">
                   Set
                 </button>

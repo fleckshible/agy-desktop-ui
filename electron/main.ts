@@ -1,11 +1,21 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
-import { exec, execFile } from 'node:child_process';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  shell,
+  type IpcMainInvokeEvent,
+} from 'electron';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   buildEnhancedEnv,
   isSelfExecutable,
+  refreshWindowsRegistryPath,
   resolveAgyCliPath,
   startAcpBridge,
   type AcpBridgeHandle,
@@ -18,12 +28,18 @@ if (!gotLock) {
   process.exit(0);
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[electron] Unhandled rejection:', reason);
+});
+
 const DEV_URL = process.env.VITE_DEV_SERVER_URL;
 const DEFAULT_BRIDGE_PORT = 4317;
+const BRIDGE_TOKEN = crypto.randomBytes(32).toString('hex');
 
 let mainWindow: BrowserWindow | null = null;
 let bridgeHandle: AcpBridgeHandle | null = null;
 let bridgePort = DEFAULT_BRIDGE_PORT;
+let isQuitting = false;
 
 app.on('second-instance', () => {
   if (!mainWindow) return;
@@ -50,6 +66,16 @@ function resolveAppIcon(): string | undefined {
   return undefined;
 }
 
+function getStateFilePath(): string {
+  return path.join(app.getPath('userData'), 'agy-state.json');
+}
+
+function validateSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+    throw new Error('Unauthorized IPC sender');
+  }
+}
+
 function runAgyVersion(
   agyPath: string,
   env: NodeJS.ProcessEnv
@@ -57,63 +83,41 @@ function runAgyVersion(
   return new Promise((resolve) => {
     const isWin = process.platform === 'win32';
     const isBatch = isWin && /\.(cmd|bat)$/i.test(agyPath);
+    const cmd = isBatch ? process.env.ComSpec || 'cmd.exe' : agyPath;
+    const args = isBatch ? ['/d', '/c', agyPath, '--version'] : ['--version'];
 
-    if (isBatch) {
-      exec(
-        `"${agyPath}" --version`,
-        {
-          timeout: 5000,
-          cwd: os.homedir(),
-          windowsHide: true,
-          env,
-          shell: process.env.ComSpec || 'cmd.exe',
-        },
-        (err, stdout, stderr) => {
-          if (err) {
-            resolve({
-              ok: false,
-              stdout: stdout || '',
-              stderr: stderr || '',
-              error: (stderr || err.message || '').trim(),
-            });
-            return;
-          }
-          resolve({ ok: true, stdout: stdout || '', stderr: stderr || '' });
+    execFile(
+      cmd,
+      args,
+      {
+        timeout: 5000,
+        cwd: os.homedir(),
+        windowsHide: true,
+        env,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({
+            ok: false,
+            stdout: stdout || '',
+            stderr: stderr || '',
+            error: (stderr || err.message || '').trim(),
+          });
+          return;
         }
-      );
-    } else {
-      execFile(
-        agyPath,
-        ['--version'],
-        {
-          timeout: 5000,
-          cwd: os.homedir(),
-          windowsHide: true,
-          env,
-        },
-        (err, stdout, stderr) => {
-          if (err) {
-            resolve({
-              ok: false,
-              stdout: stdout || '',
-              stderr: stderr || '',
-              error: (stderr || err.message || '').trim(),
-            });
-            return;
-          }
-          resolve({ ok: true, stdout: stdout || '', stderr: stderr || '' });
-        }
-      );
-    }
+        resolve({ ok: true, stdout: stdout || '', stderr: stderr || '' });
+      }
+    );
   });
 }
 
-async function checkAgyCli(): Promise<{
+async function checkAgyCli(refreshEnv = false): Promise<{
   installed: boolean;
   version?: string;
   error?: string;
 }> {
-  const env = buildEnhancedEnv();
+  const regPath = refreshEnv ? await refreshWindowsRegistryPath() : null;
+  const env = buildEnhancedEnv(process.env, regPath);
   const agyPath = await resolveAgyCliPath(env);
 
   if (!agyPath || isSelfExecutable(agyPath)) {
@@ -137,6 +141,24 @@ async function checkAgyCli(): Promise<{
 }
 
 function configureMenu(): void {
+  const viewItems: Electron.MenuItemConstructorOptions[] = [
+    { role: 'resetZoom' },
+    { role: 'zoomIn' },
+    { role: 'zoomOut' },
+    { type: 'separator' },
+    { role: 'togglefullscreen' },
+  ];
+
+  // Disable Reload and DevTools in packaged production builds
+  if (!app.isPackaged) {
+    viewItems.unshift(
+      { role: 'reload' },
+      { role: 'forceReload' },
+      { role: 'toggleDevTools' },
+      { type: 'separator' }
+    );
+  }
+
   const template: Electron.MenuItemConstructorOptions[] = [
     {
       label: 'File',
@@ -156,21 +178,16 @@ function configureMenu(): void {
     },
     {
       label: 'View',
-      submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools' },
-        { type: 'separator' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
-        { type: 'separator' },
-        { role: 'togglefullscreen' },
-      ],
+      submenu: viewItems,
     },
   ];
   const menu = Menu.buildFromTemplate(template);
   Menu.setApplicationMenu(menu);
+}
+
+function isAllowedAppUrl(targetUrl: string): boolean {
+  if (DEV_URL && targetUrl.startsWith(DEV_URL)) return true;
+  return targetUrl.startsWith('file://') && targetUrl.includes('index.html');
 }
 
 function createWindow(): BrowserWindow {
@@ -181,8 +198,9 @@ function createWindow(): BrowserWindow {
     height: 860,
     minWidth: 820,
     minHeight: 600,
+    show: false,
     backgroundColor: '#0E0E0F',
-    title: 'agy',
+    title: 'Agy Desktop',
     icon,
     autoHideMenuBar: true,
     titleBarStyle: 'hidden',
@@ -196,7 +214,12 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      devTools: !app.isPackaged,
     },
+  });
+
+  win.once('ready-to-show', () => {
+    win.show();
   });
 
   // Preserve Ctrl+ / Ctrl- / Ctrl0 zoom shortcuts cleanly on Windows
@@ -217,7 +240,15 @@ function createWindow(): BrowserWindow {
     }
   });
 
-  // Open external links in default system browser
+  // Block navigation away from app origin/file; route external https?:// to system browser
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAllowedAppUrl(url)) return;
+    event.preventDefault();
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+  });
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       void shell.openExternal(url);
@@ -241,12 +272,19 @@ function createWindow(): BrowserWindow {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('agy:pick-folder', async (_event, defaultPath?: string) => {
+  ipcMain.handle('agy:pick-folder', async (event, defaultPath?: unknown) => {
+    validateSender(event);
+    const validDefault =
+      typeof defaultPath === 'string' &&
+      defaultPath.length > 0 &&
+      fs.existsSync(defaultPath)
+        ? defaultPath
+        : os.homedir();
+
     const targetWindow = mainWindow ?? BrowserWindow.getFocusedWindow();
     const options: Electron.OpenDialogOptions = {
       properties: ['openDirectory'],
-      defaultPath:
-        defaultPath && fs.existsSync(defaultPath) ? defaultPath : os.homedir(),
+      defaultPath: validDefault,
     };
     const result = targetWindow
       ? await dialog.showOpenDialog(targetWindow, options)
@@ -258,11 +296,67 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
-  ipcMain.handle('agy:get-default-workspace-path', () => os.homedir());
+  ipcMain.handle('agy:pick-files', async (event, defaultPath?: unknown) => {
+    validateSender(event);
+    const validDefault =
+      typeof defaultPath === 'string' &&
+      defaultPath.length > 0 &&
+      fs.existsSync(defaultPath)
+        ? defaultPath
+        : os.homedir();
 
-  ipcMain.handle('agy:check-agy-installed', () => checkAgyCli());
+    const targetWindow = mainWindow ?? BrowserWindow.getFocusedWindow();
+    const options: Electron.OpenDialogOptions = {
+      properties: ['openFile', 'multiSelections'],
+      defaultPath: validDefault,
+    };
+    const result = targetWindow
+      ? await dialog.showOpenDialog(targetWindow, options)
+      : await dialog.showOpenDialog(options);
 
-  ipcMain.handle('agy:get-bridge-port', () => bridgePort);
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+    return result.filePaths;
+  });
+
+  ipcMain.handle('agy:get-default-workspace-path', (event) => {
+    validateSender(event);
+    return os.homedir();
+  });
+
+  ipcMain.handle('agy:check-agy-installed', (event, refreshEnv?: unknown) => {
+    validateSender(event);
+    return checkAgyCli(Boolean(refreshEnv));
+  });
+
+  ipcMain.handle('agy:get-bridge-config', (event) => {
+    validateSender(event);
+    return { port: bridgePort, token: BRIDGE_TOKEN };
+  });
+
+  ipcMain.handle('agy:load-state', async (event) => {
+    validateSender(event);
+    const filePath = getStateFilePath();
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      return await fs.promises.readFile(filePath, 'utf8');
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('agy:save-state', async (event, json: unknown) => {
+    validateSender(event);
+    if (typeof json !== 'string') {
+      throw new Error('Invalid state payload');
+    }
+    const filePath = getStateFilePath();
+    const tmpPath = `${filePath}.tmp`;
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(tmpPath, json, 'utf8');
+    await fs.promises.rename(tmpPath, filePath);
+  });
 }
 
 async function stopBridgeCleanly(): Promise<void> {
@@ -277,7 +371,11 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
 
   try {
-    bridgeHandle = await startAcpBridge(DEFAULT_BRIDGE_PORT, '127.0.0.1');
+    bridgeHandle = await startAcpBridge(
+      DEFAULT_BRIDGE_PORT,
+      '127.0.0.1',
+      BRIDGE_TOKEN
+    );
     bridgePort = bridgeHandle.port;
   } catch (err) {
     console.error('[electron] Failed to start embedded ACP bridge:', err);
@@ -292,14 +390,18 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
-  void stopBridgeCleanly();
+app.on('before-quit', (event) => {
+  if (isQuitting) return;
+  if (!bridgeHandle) return;
+  event.preventDefault();
+  isQuitting = true;
+  void stopBridgeCleanly().finally(() => {
+    app.exit(0);
+  });
 });
 
 app.on('window-all-closed', () => {
-  void stopBridgeCleanly().finally(() => {
-    if (process.platform !== 'darwin') {
-      app.quit();
-    }
-  });
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
 });

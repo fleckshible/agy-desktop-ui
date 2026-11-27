@@ -7,21 +7,21 @@ import {
 export function TopBar() {
   const sidebarOpen = useTelemetryStore((s) => s.sidebarOpen);
   const toggleSidebar = useTelemetryStore((s) => s.toggleSidebar);
-  const activeSession = useTelemetryStore(getActiveSession);
   const inspectorOpen = useTelemetryStore((s) => s.inspectorOpen);
   const toggleInspector = useTelemetryStore((s) => s.toggleInspector);
-
-  const activeWorkers = activeSession.steps.reduce(
-    (acc, step) => acc + step.workers.filter((w) => w.status === 'running').length,
-    0
+  const activeWorkers = useTelemetryStore((s) =>
+    getActiveSession(s).steps.reduce(
+      (acc, step) => acc + step.workers.filter((w) => w.status === 'running').length,
+      0
+    )
   );
-  const changeCount = activeSession.activeDiff ? 1 : 0;
+  const hasChange = useTelemetryStore((s) => Boolean(getActiveSession(s).activeDiff));
 
   let inspectorNote = '';
   if (activeWorkers > 0) {
     inspectorNote = `${activeWorkers} active`;
-  } else if (changeCount > 0) {
-    inspectorNote = `${changeCount} change`;
+  } else if (hasChange) {
+    inspectorNote = '1 change';
   }
 
   return (
