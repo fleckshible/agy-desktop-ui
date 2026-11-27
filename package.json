@@ -1,0 +1,82 @@
+{
+  "name": "agy-cli-hud",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Standalone Windows desktop UI for local agy CLI sessions over ACP",
+  "type": "module",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "dev:bridge": "tsx server/acp-bridge.ts",
+    "dev:live": "concurrently -n BRIDGE,UI -c gray,blue \"tsx server/acp-bridge.ts\" \"vite\"",
+    "build": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json --noEmit && vite build",
+    "preview": "vite preview",
+    "icons:generate": "node scripts/generate-icons.mjs",
+    "electron:compile": "tsc -p tsconfig.electron.json && node scripts/write-electron-pkg.mjs",
+    "electron:dev": "concurrently -k -n VITE,ELECTRON -c blue,gray \"vite\" \"wait-on http://localhost:5173 && npm run electron:compile && node scripts/electron-dev.mjs\"",
+    "electron:build": "npm run build && npm run electron:compile && electron-builder --win"
+  },
+  "build": {
+    "appId": "com.agy.desktop",
+    "productName": "agy",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "build/icon.*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
+  "dependencies": {
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "three": "^0.176.0",
+    "ws": "^8.18.2",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@types/three": "^0.176.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "sharp": "^0.35.5",
+    "tsx": "^4.19.4",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5",
+    "wait-on": "^9.5.1"
+  }
+}
