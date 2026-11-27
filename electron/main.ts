@@ -3,7 +3,11 @@ import { exec } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startAcpBridge, type AcpBridgeHandle } from '../server/acp-bridge';
+import {
+  buildEnhancedEnv,
+  startAcpBridge,
+  type AcpBridgeHandle,
+} from '../server/acp-bridge';
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL;
 const DEFAULT_BRIDGE_PORT = 4317;
@@ -29,25 +33,69 @@ function resolveAppIcon(): string | undefined {
   return undefined;
 }
 
-function checkAgyCli(): Promise<{
+function runShellCommand(
+  cmd: string,
+  env: NodeJS.ProcessEnv
+): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
+  return new Promise((resolve) => {
+    exec(
+      cmd,
+      {
+        timeout: 5000,
+        windowsHide: true,
+        env,
+        shell: process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : undefined,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({
+            ok: false,
+            stdout: stdout || '',
+            stderr: stderr || '',
+            error: (stderr || err.message || '').trim(),
+          });
+          return;
+        }
+        resolve({ ok: true, stdout: stdout || '', stderr: stderr || '' });
+      }
+    );
+  });
+}
+
+async function checkAgyCli(): Promise<{
   installed: boolean;
   version?: string;
   error?: string;
 }> {
-  return new Promise((resolve) => {
-    const cmd = process.platform === 'win32' ? 'agy.cmd --version' : 'agy --version';
-    exec(cmd, { timeout: 5000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) {
-        resolve({
-          installed: false,
-          error: (stderr || err.message || 'agy not found on PATH').trim(),
-        });
-        return;
+  const env = buildEnhancedEnv();
+  const direct = await runShellCommand('agy --version', env);
+  if (direct.ok) {
+    const version =
+      (direct.stdout || direct.stderr).trim().split(/\r?\n/)[0] || undefined;
+    return { installed: true, version };
+  }
+
+  if (process.platform === 'win32') {
+    const whereRes = await runShellCommand('where agy', env);
+    if (whereRes.ok) {
+      const resolved = whereRes.stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0);
+      if (resolved) {
+        const verRes = await runShellCommand(`"${resolved}" --version`, env);
+        const version =
+          (verRes.stdout || verRes.stderr).trim().split(/\r?\n/)[0] || undefined;
+        return { installed: true, version };
       }
-      const version = (stdout || stderr || '').trim().split(/\r?\n/)[0] || undefined;
-      resolve({ installed: true, version });
-    });
-  });
+    }
+  }
+
+  return {
+    installed: false,
+    error: direct.error || 'agy not found on PATH',
+  };
 }
 
 function configureMenu(): void {

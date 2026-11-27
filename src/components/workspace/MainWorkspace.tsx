@@ -33,10 +33,6 @@ import {
   type StepItem,
   type ThinkingLevel,
 } from '../../store/useTelemetryStore';
-import {
-  applyManualStateOverride,
-  triggerUserPromptRun,
-} from '../../engine/DemoEngine';
 import { liveAcpClient } from '../../engine/LiveAcpClient';
 
 function CodeBlock({
@@ -178,7 +174,6 @@ const EFFORT_LABELS: Record<ThinkingLevel, string> = {
 
 export function MainWorkspace() {
   const activeSession = useTelemetryStore(getActiveSession);
-  const demoEnabled = useTelemetryStore((s) => s.demoEnabled);
   const authRequired = useTelemetryStore((s) => s.authRequired);
   const agyInstalled = useTelemetryStore((s) => s.agyInstalled);
   const setAgyStatus = useTelemetryStore((s) => s.setAgyStatus);
@@ -192,7 +187,6 @@ export function MainWorkspace() {
   const setSessionExecutorModel = useTelemetryStore((s) => s.setSessionExecutorModel);
   const setSessionThinkingLevel = useTelemetryStore((s) => s.setSessionThinkingLevel);
   const setSessionWorkspacePath = useTelemetryStore((s) => s.setSessionWorkspacePath);
-  const resolveSessionApproval = useTelemetryStore((s) => s.resolveSessionApproval);
   const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
   const appendSessionRunLog = useTelemetryStore((s) => s.appendSessionRunLog);
 
@@ -266,21 +260,13 @@ export function MainWorkspace() {
   const dispatchPrompt = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
-    if (demoEnabled) {
-      triggerUserPromptRun(trimmed, sessionId);
-    } else {
-      liveAcpClient.sendPrompt(sessionId, trimmed);
-    }
+    liveAcpClient.sendPrompt(sessionId, trimmed);
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (isRunning) {
-      if (demoEnabled) {
-        applyManualStateOverride('IDLE', sessionId);
-      } else {
-        liveAcpClient.stopChat(sessionId);
-      }
+      liveAcpClient.stopChat(sessionId);
       return;
     }
     const trimmed = prompt.trim();
@@ -308,20 +294,12 @@ export function MainWorkspace() {
       }
     } else if (e.key === 'Escape') {
       setPrompt('');
-      if (demoEnabled) {
-        applyManualStateOverride('IDLE', sessionId);
-      } else {
-        liveAcpClient.stopChat(sessionId);
-      }
+      liveAcpClient.stopChat(sessionId);
     }
   };
 
   const handleApproval = (decision: 'approved' | 'rejected') => {
-    if (demoEnabled) {
-      resolveSessionApproval(decision, sessionId);
-    } else {
-      liveAcpClient.replyPermission(sessionId, decision);
-    }
+    liveAcpClient.replyPermission(sessionId, decision);
   };
 
   const handleAttach = () => {
@@ -372,14 +350,14 @@ export function MainWorkspace() {
     <section className="gm-chat-view" aria-label="Chat workspace">
       <div className="gm-feed-scroll">
         <div className="gm-feed-column">
-          {/* Missing agy CLI Banner (Live Mode) */}
-          {!demoEnabled && agyInstalled === false && (
+          {/* Missing agy CLI Banner */}
+          {agyInstalled === false && (
             <div className="gm-auth-banner" role="alert">
               <div className="gm-auth-banner__left">
                 <Terminal size={16} strokeWidth={1.75} className="gm-mono-icon" />
                 <span>
                   <code>agy</code> CLI was not found on <code>PATH</code>. Install{' '}
-                  <code>agy</code> and restart or retry to use Live Mode.
+                  <code>agy</code> and restart or retry to connect live sessions.
                 </span>
               </div>
               <button
@@ -394,7 +372,7 @@ export function MainWorkspace() {
           )}
 
           {/* Missing ACP Credentials Banner */}
-          {!demoEnabled && authRequired && (
+          {authRequired && (
             <div className="gm-auth-banner" role="alert">
               <div className="gm-auth-banner__left">
                 <KeyRound size={16} strokeWidth={1.75} />

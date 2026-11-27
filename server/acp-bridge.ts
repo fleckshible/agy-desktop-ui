@@ -1,10 +1,56 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const DEFAULT_PORT = 4317;
 const DEFAULT_HOST = '127.0.0.1';
+
+export function buildEnhancedEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (process.platform !== 'win32') {
+    return env;
+  }
+
+  const home = os.homedir();
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+
+  const extraDirs = [
+    path.join(appData, 'npm'),
+    path.join(localAppData, 'Programs'),
+    path.join(home, '.local', 'bin'),
+  ];
+
+  // Normalize Windows PATH key (may be Path or PATH)
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  const currentPath = env[pathKey] ?? '';
+  const existing = new Set(
+    currentPath
+      .split(path.delimiter)
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const additions = extraDirs.filter(
+    (dir) => !existing.has(dir.toLowerCase()) && fs.existsSync(dir)
+  );
+
+  if (additions.length > 0) {
+    const merged = currentPath
+      ? `${currentPath}${path.delimiter}${additions.join(path.delimiter)}`
+      : additions.join(path.delimiter);
+    env[pathKey] = merged;
+    if (pathKey !== 'PATH') {
+      env.PATH = merged;
+    }
+  }
+
+  return env;
+}
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -70,10 +116,11 @@ class AgySessionProcess {
 
   private async spawnAndHandshake(mcpServers: McpConfigInput[]): Promise<void> {
     const isWin = process.platform === 'win32';
-    const proc = spawn(isWin ? 'agy.cmd' : 'agy', ['acp'], {
+    const proc = spawn('agy', ['acp'], {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: isWin,
+      env: buildEnhancedEnv(),
       windowsHide: true,
     });
     this.proc = proc;

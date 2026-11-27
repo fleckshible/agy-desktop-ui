@@ -125,15 +125,15 @@ class LiveAcpClientManager {
     if (!ok) {
       store.setSessionAgentState('IDLE', chatId);
       const hint = window.electronAPI
-        ? 'Embedded ACP bridge is reconnecting — check that `agy` CLI is installed on PATH or enable Demo Mode in Settings.'
-        : 'Live ACP bridge offline — run `npm run dev:live` or enable Demo Mode in Settings.';
+        ? 'Embedded ACP bridge is reconnecting — check that `agy` CLI is installed on PATH.'
+        : 'Live ACP bridge offline — start it with `npm run dev:live`.';
       store.appendSessionRunLog('SYS', hint, chatId);
       store.appendSessionMessage(
         'assistant',
         `Live ACP bridge (\`${this.bridgeUrl}\`) is not connected. ${
           window.electronAPI
-            ? 'Verify `agy` CLI is installed on `PATH` or re-enable **Demo Mode** in Settings.'
-            : 'Start it with `npm run dev:live` or re-enable **Demo Mode** in Settings.'
+            ? 'Verify `agy` CLI is installed on `PATH` and try again.'
+            : 'Start the local bridge with `npm run dev:live` and try again.'
         }`,
         chatId
       );
@@ -365,16 +365,10 @@ class LiveAcpClientManager {
 export const liveAcpClient = new LiveAcpClientManager();
 
 export function useLiveAcpBridge(): void {
-  const demoEnabled = useTelemetryStore((s) => s.demoEnabled);
-
   useEffect(() => {
-    if (!demoEnabled) {
-      liveAcpClient.start();
-    } else {
-      liveAcpClient.stop();
-    }
+    liveAcpClient.start();
     return () => {
       liveAcpClient.stop();
     };
-  }, [demoEnabled]);
+  }, []);
 }

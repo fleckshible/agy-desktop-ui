@@ -20,7 +20,6 @@ import {
   useTelemetryStore,
   type NavTab,
 } from '../../store/useTelemetryStore';
-import { stopDemoSession } from '../../engine/DemoEngine';
 import { liveAcpClient } from '../../engine/LiveAcpClient';
 import { ChangePathModal, NewChatModal } from './ChatModals';
 
@@ -115,7 +114,6 @@ export function Sidebar() {
 
   const handleDelete = (id: string) => {
     setMenuState(null);
-    stopDemoSession(id);
     liveAcpClient.deleteChat(id);
     deleteSession(id);
   };

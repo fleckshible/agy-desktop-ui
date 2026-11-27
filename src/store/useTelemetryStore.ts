@@ -265,12 +265,12 @@ export function getFolderBasename(fullPath: string): string {
 
 let logSeq = 0;
 let msgSeq = 0;
-let sessionSeq = 3;
+let sessionSeq = 1;
 
 const INITIAL_SESSIONS: ChatSession[] = [
   {
-    id: 'session-shader',
-    title: 'Shader Refactor',
+    id: 'session-1',
+    title: 'New chat',
     updatedAt: 'Just now',
     workspacePath: DEFAULT_PATH,
     selectedModel: 'orchestrator-auto',
@@ -279,119 +279,16 @@ const INITIAL_SESSIONS: ChatSession[] = [
     thinkingLevel: 'high',
     swarmEnabled: true,
     agentState: 'IDLE',
-    messages: [
-      {
-        id: `msg-${++msgSeq}`,
-        role: 'assistant',
-        timestamp: formatTimestamp(),
-        content:
-          'Ready in your workspace. **Orchestrator** is routing planning to **Gemini 4 Neon** and parallel edits to **Gemini 4 Hydrogen**.\n\n- Ask a question or paste a task below to start a run\n- Toggle **Demo Mode** off in Settings to connect live `agy acp` sessions\n\n```ts\n// Live ACP JSON-RPC 2.0 bridge\nconst bridge = "ws://127.0.0.1:4317";\n```',
-      },
-    ],
+    messages: [],
     steps: [],
     activeDiff: null,
     pendingApproval: null,
-    runLog: [
-      {
-        id: `log-${++logSeq}`,
-        timestamp: formatTimestamp(),
-        tag: 'SYS',
-        message: 'session initialized · Orchestrator (Neon -> Hydrogen)',
-      },
-    ],
+    runLog: [],
     tokenUsage: {
-      inputTokens: 48200,
-      outputTokens: 14600,
-      cachedTokens: 38400,
-      requests: 12,
-    },
-  },
-  {
-    id: 'session-quota',
-    title: 'Quota Audit',
-    updatedAt: '2h ago',
-    workspacePath: '/workspace/billing-service',
-    selectedModel: 'gemini-4-hydrogen',
-    plannerModel: 'gemini-4-neon',
-    executorModel: 'gemini-4-hydrogen',
-    thinkingLevel: 'low',
-    swarmEnabled: false,
-    agentState: 'IDLE',
-    messages: [
-      {
-        id: `msg-${++msgSeq}`,
-        role: 'user',
-        timestamp: '14:12:04',
-        content: 'Audit our prompt cache hit ratio and check if any workers are idling.',
-      },
-      {
-        id: `msg-${++msgSeq}`,
-        role: 'assistant',
-        timestamp: '14:12:19',
-        content:
-          'Cache hit rate is holding steady at 82.1% across billing-service. All worker slots are healthy with zero stalled dispatches.',
-      },
-    ],
-    steps: [],
-    activeDiff: null,
-    pendingApproval: null,
-    runLog: [
-      {
-        id: `log-${++logSeq}`,
-        timestamp: '14:12:04',
-        tag: 'SYS',
-        message: 'quota audit completed · 82.1% cache hit',
-      },
-    ],
-    tokenUsage: {
-      inputTokens: 31400,
-      outputTokens: 8200,
-      cachedTokens: 25800,
-      requests: 9,
-    },
-  },
-  {
-    id: 'session-blender',
-    title: 'Blender MCP Setup',
-    updatedAt: 'Yesterday',
-    workspacePath: '/workspace/blender-rig',
-    selectedModel: 'gemini-4-neon',
-    plannerModel: 'gemini-4-neon',
-    executorModel: 'gemini-4-flash',
-    thinkingLevel: 'medium',
-    swarmEnabled: true,
-    agentState: 'IDLE',
-    messages: [
-      {
-        id: `msg-${++msgSeq}`,
-        role: 'user',
-        timestamp: '19:40:11',
-        content: 'Verify blender-mcp connection and list available scene tools.',
-      },
-      {
-        id: `msg-${++msgSeq}`,
-        role: 'assistant',
-        timestamp: '19:40:22',
-        content:
-          'Connected to blender-mcp (11 tools registered: get_scene_info, execute_blender_code, generate_3d, import_asset, and viewport look). Ready for scene scripting.',
-      },
-    ],
-    steps: [],
-    activeDiff: null,
-    pendingApproval: null,
-    runLog: [
-      {
-        id: `log-${++logSeq}`,
-        timestamp: '19:40:22',
-        tag: 'TOOL',
-        message: 'blender-mcp handshake ok (11 tools)',
-      },
-    ],
-    tokenUsage: {
-      inputTokens: 62900,
-      outputTokens: 19400,
-      cachedTokens: 46100,
-      requests: 15,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      requests: 0,
     },
   },
 ];
@@ -403,7 +300,6 @@ export interface TelemetryState {
   ambientCoreEnabled: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
-  demoEnabled: boolean;
   bridgeConnected: boolean;
   authRequired: boolean;
   agyInstalled: boolean | null;
@@ -431,8 +327,6 @@ export interface TelemetryState {
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
   openInspectorTab: (tab: InspectorTab) => void;
-  setDemoEnabled: (enabled: boolean) => void;
-  toggleDemo: () => void;
   setBridgeConnected: (connected: boolean) => void;
   setAuthRequired: (required: boolean) => void;
   setAgyStatus: (installed: boolean, version?: string) => void;
@@ -501,7 +395,6 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   ambientCoreEnabled: true,
   inspectorOpen: false,
   inspectorTab: 'changes',
-  demoEnabled: true,
   bridgeConnected: false,
   authRequired: false,
   agyInstalled: null,
@@ -509,11 +402,7 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   pulseNonce: 0,
 
   defaultWorkspacePath: DEFAULT_PATH,
-  recentPaths: [
-    DEFAULT_PATH,
-    '/workspace/billing-service',
-    '/workspace/blender-rig',
-  ],
+  recentPaths: [DEFAULT_PATH],
   approvalPolicy: 'always-ask',
 
   extensions: INITIAL_EXTENSIONS,
@@ -529,8 +418,6 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   openInspectorTab: (inspectorTab) => set({ inspectorOpen: true, inspectorTab }),
-  setDemoEnabled: (demoEnabled) => set({ demoEnabled }),
-  toggleDemo: () => set((s) => ({ demoEnabled: !s.demoEnabled })),
   setBridgeConnected: (bridgeConnected) => set({ bridgeConnected }),
   setAuthRequired: (authRequired) => set({ authRequired }),
   setAgyStatus: (agyInstalled, version) =>
@@ -628,25 +515,11 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
         thinkingLevel: 'medium',
         swarmEnabled: true,
         agentState: 'IDLE',
-        messages: [
-          {
-            id: `msg-${++msgSeq}`,
-            role: 'assistant',
-            timestamp: formatTimestamp(),
-            content: `Session ready in \`${folder}\`. What would you like to work on?`,
-          },
-        ],
+        messages: [],
         steps: [],
         activeDiff: null,
         pendingApproval: null,
-        runLog: [
-          {
-            id: `log-${++logSeq}`,
-            timestamp: formatTimestamp(),
-            tag: 'SYS',
-            message: `session created · workspace ${chosenPath}`,
-          },
-        ],
+        runLog: [],
         tokenUsage: {
           inputTokens: 0,
           outputTokens: 0,
@@ -811,7 +684,9 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
       };
       return {
         sessions: updateSessionById(s.sessions, targetId, (sess) => {
-          const shouldRename = role === 'user' && sess.title.startsWith('New Chat');
+          const shouldRename =
+            role === 'user' &&
+            (sess.title === 'New chat' || sess.title.startsWith('New Chat'));
           return {
             ...sess,
             title: shouldRename

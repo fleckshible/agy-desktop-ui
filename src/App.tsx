@@ -1,5 +1,4 @@
 import { useEffect } from 'react';
-import { useDemoEngine } from './engine/DemoEngine';
 import { liveAcpClient, useLiveAcpBridge } from './engine/LiveAcpClient';
 import {
   getActiveSession,
@@ -19,7 +18,6 @@ import { InspectorDrawer } from './components/workspace/InspectorDrawer';
 import './components/workspace/WorkspaceLayout.css';
 
 export function App() {
-  useDemoEngine();
   useLiveAcpBridge();
 
   const activeTab = useTelemetryStore((s) => s.activeTab);
@@ -81,18 +79,10 @@ export function App() {
       if (!activeSess.pendingApproval) return;
       if (e.key === 'y' || e.key === 'Y') {
         e.preventDefault();
-        if (store.demoEnabled) {
-          store.resolveSessionApproval('approved', activeSess.id);
-        } else {
-          liveAcpClient.replyPermission(activeSess.id, 'approved');
-        }
+        liveAcpClient.replyPermission(activeSess.id, 'approved');
       } else if (e.key === 'n' || e.key === 'N') {
         e.preventDefault();
-        if (store.demoEnabled) {
-          store.resolveSessionApproval('rejected', activeSess.id);
-        } else {
-          liveAcpClient.replyPermission(activeSess.id, 'rejected');
-        }
+        liveAcpClient.replyPermission(activeSess.id, 'rejected');
       }
     };
     window.addEventListener('keydown', onKeyDown);

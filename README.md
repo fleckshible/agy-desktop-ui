@@ -7,12 +7,12 @@ A standalone Windows desktop application (Electron + React + TypeScript + Vite) 
 - **Built-in Silent ACP Bridge:** Automatically starts a local loopback WebSocket bridge (`127.0.0.1:4317`, with automatic fallback port selection) on app launch and cleanly terminates all `agy acp` child processes on exit.
 - **Multi-Session Chat & Workspace Routing:** Run multiple chats across different local project folders with per-chat model selection, Orchestrator Planner/Executor routing, thinking effort controls, and inline tool/diff inspection.
 - **Native Windows Desktop Shell:** Dark matte-charcoal window (`#0E0E0F`), custom native dark titlebar overlay, native Windows folder picker (`Browse`), and full `Ctrl+` / `Ctrl-` / `Ctrl0` zoom support.
-- **Demo Mode & Browser Fallback:** Test the interface immediately in Demo Mode, or run `npm run dev` in a standard browser.
+- **Browser Fallback:** Run `npm run dev:live` (or `npm run dev` for UI-only) in a standard browser when needed.
 
 ## Prerequisites
 
 - **Node.js** 20+ and **npm**
-- **`agy` CLI** installed and available on your system `PATH` (required for Live Mode; Demo Mode works without it)
+- **`agy` CLI** installed and available on your system `PATH`
 
 Verify `agy` is available:
 
@@ -37,11 +37,11 @@ npm run electron:dev
 Run in a browser (fallback):
 
 ```bash
-# UI only (Demo Mode)
-npm run dev
-
 # UI + standalone local ACP bridge
 npm run dev:live
+
+# UI only
+npm run dev
 ```
 
 ## Building the Windows `.exe`

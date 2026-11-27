@@ -21,11 +21,9 @@ import {
   getActiveSession,
   getFolderBasename,
   useTelemetryStore,
-  type AgentState,
   type ApprovalPolicy,
   type ThinkingLevel,
 } from '../../store/useTelemetryStore';
-import { applyManualStateOverride } from '../../engine/DemoEngine';
 
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -609,32 +607,22 @@ export function UsageView() {
 }
 
 /* ============================================================================
- * 4. Settings View (with quiet Live / Demo ACP status indicator)
+ * 4. Settings View (with quiet Live ACP status indicator)
  * ============================================================================ */
 
 export function SettingsView() {
-  const activeSession = useTelemetryStore(getActiveSession);
   const defaultWorkspacePath = useTelemetryStore((s) => s.defaultWorkspacePath);
   const setDefaultWorkspacePath = useTelemetryStore((s) => s.setDefaultWorkspacePath);
   const approvalPolicy = useTelemetryStore((s) => s.approvalPolicy);
   const setApprovalPolicy = useTelemetryStore((s) => s.setApprovalPolicy);
   const ambientCoreEnabled = useTelemetryStore((s) => s.ambientCoreEnabled);
   const toggleAmbientCore = useTelemetryStore((s) => s.toggleAmbientCore);
-  const demoEnabled = useTelemetryStore((s) => s.demoEnabled);
-  const toggleDemo = useTelemetryStore((s) => s.toggleDemo);
   const bridgeConnected = useTelemetryStore((s) => s.bridgeConnected);
 
   const policies: Array<{ id: ApprovalPolicy; label: string }> = [
     { id: 'always-ask', label: 'Always Ask' },
     { id: 'auto-safe', label: 'Auto-Safe' },
     { id: 'auto-all', label: 'Auto-All' },
-  ];
-
-  const states: Array<{ id: AgentState; label: string }> = [
-    { id: 'IDLE', label: 'IDLE' },
-    { id: 'THINKING', label: 'THINKING' },
-    { id: 'TOOL_ACTIVE', label: 'TOOL' },
-    { id: 'APPROVAL_GATE', label: 'GATE' },
   ];
 
   return (
@@ -644,22 +632,16 @@ export function SettingsView() {
           <div>
             <h1 className="gm-page__title">Settings</h1>
             <p className="gm-page__subtitle">
-              Workspace defaults, approval policy, ambient 3D backdrop, and ACP runtime mode.
+              Workspace defaults, approval policy, ambient 3D backdrop, and live ACP status.
             </p>
           </div>
           <span className="gm-mode-indicator font-mono">
             <span
               className={`gm-mode-indicator__dot ${
-                !demoEnabled && bridgeConnected
-                  ? 'gm-mode-indicator__dot--live'
-                  : ''
+                bridgeConnected ? 'gm-mode-indicator__dot--live' : ''
               }`}
             />
-            {demoEnabled
-              ? 'Demo'
-              : bridgeConnected
-                ? 'Live · ACP'
-                : 'Live · Offline'}
+            {bridgeConnected ? 'Live · ACP' : 'Offline'}
           </span>
         </div>
 
@@ -744,62 +726,6 @@ export function SettingsView() {
             >
               <span className="gm-switch__thumb" />
             </button>
-          </div>
-
-          <div className="gm-settings-divider" />
-
-          <div className="gm-settings-row">
-            <div>
-              <div className="gm-settings-row__title">Demo Mode</div>
-              <div className="gm-settings-row__desc">
-                {window.electronAPI ? (
-                  <>
-                    Turn off to connect directly to local <code>agy acp</code> via the built-in desktop bridge.
-                  </>
-                ) : (
-                  <>
-                    Turn off to connect directly to local <code>agy acp</code> via{' '}
-                    <code>ws://127.0.0.1:4317</code> (<code>npm run dev:live</code>).
-                  </>
-                )}
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={demoEnabled}
-              className={`gm-switch ${demoEnabled ? 'gm-switch--on' : ''}`}
-              onClick={toggleDemo}
-            >
-              <span className="gm-switch__thumb" />
-            </button>
-          </div>
-
-          <div className="gm-settings-divider" />
-
-          <div className="gm-settings-row">
-            <div>
-              <div className="gm-settings-row__title">Manual State Override</div>
-              <div className="gm-settings-row__desc">
-                Test agent state transitions on <span className="gm-inline-strong">{activeSession.title}</span>.
-              </div>
-            </div>
-            <div className="gm-segmented">
-              {states.map((st) => (
-                <button
-                  key={st.id}
-                  type="button"
-                  className={`gm-segmented__btn ${
-                    activeSession.agentState === st.id
-                      ? 'gm-segmented__btn--active'
-                      : ''
-                  }`}
-                  onClick={() => applyManualStateOverride(st.id)}
-                >
-                  {st.label}
-                </button>
-              ))}
-            </div>
           </div>
         </div>
       </div>
