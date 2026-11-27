@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 const DEFAULT_PORT = 4317;
 const DEFAULT_HOST = '127.0.0.1';
+
+export function isSelfExecutable(candidatePath: string): boolean {
+  const resolved = path.resolve(candidatePath).toLowerCase();
+  const selfExec = path.resolve(process.execPath).toLowerCase();
+  const selfDir = path.resolve(path.dirname(process.execPath)).toLowerCase();
+  return resolved === selfExec || resolved.startsWith(`${selfDir}${path.sep}`);
+}
 
 export function buildEnhancedEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
@@ -50,6 +57,68 @@ export function buildEnhancedEnv(baseEnv: NodeJS.ProcessEnv = process.env): Node
   }
 
   return env;
+}
+
+function rankWinCandidate(filePath: string): number {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return 0;
+  if (lower.endsWith('.exe')) return 1;
+  return 2;
+}
+
+export function resolveAgyCliPath(
+  env: NodeJS.ProcessEnv = buildEnhancedEnv()
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32';
+    const lookupCmd = isWin ? 'where.exe' : 'which';
+
+    execFile(
+      lookupCmd,
+      ['agy'],
+      {
+        env,
+        cwd: os.homedir(),
+        timeout: 5000,
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        const candidates: string[] = [];
+
+        if (!err && stdout) {
+          for (const rawLine of stdout.split(/\r?\n/)) {
+            const trimmed = rawLine.trim();
+            if (!trimmed) continue;
+            if (!fs.existsSync(trimmed)) continue;
+            if (isSelfExecutable(trimmed)) continue;
+            if (isWin && trimmed.toLowerCase().endsWith('.ps1')) continue;
+            candidates.push(trimmed);
+          }
+        }
+
+        if (isWin) {
+          const home = os.homedir();
+          const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+          const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+          const fallbackPaths = [
+            path.join(appData, 'npm', 'agy.cmd'),
+            path.join(localAppData, 'Programs', 'agy', 'agy.exe'),
+            path.join(home, '.local', 'bin', 'agy.cmd'),
+            path.join(home, '.local', 'bin', 'agy.exe'),
+          ];
+          for (const fb of fallbackPaths) {
+            if (fs.existsSync(fb) && !isSelfExecutable(fb)) {
+              candidates.push(fb);
+            }
+          }
+
+          candidates.sort((a, b) => rankWinCandidate(a) - rankWinCandidate(b));
+        }
+
+        resolve(candidates[0] ?? null);
+      }
+    );
+  });
 }
 
 interface RpcMessage {
@@ -116,11 +185,21 @@ class AgySessionProcess {
 
   private async spawnAndHandshake(mcpServers: McpConfigInput[]): Promise<void> {
     const isWin = process.platform === 'win32';
-    const proc = spawn('agy', ['acp'], {
+    const env = buildEnhancedEnv();
+    const agyPath = await resolveAgyCliPath(env);
+
+    if (!agyPath || isSelfExecutable(agyPath)) {
+      throw new Error('agy CLI was not found on PATH');
+    }
+
+    const needsShell = isWin && /\.(cmd|bat)$/i.test(agyPath);
+    const command = needsShell ? `"${agyPath}"` : agyPath;
+
+    const proc = spawn(command, ['acp'], {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: isWin,
-      env: buildEnhancedEnv(),
+      shell: needsShell,
+      env,
       windowsHide: true,
     });
     this.proc = proc;

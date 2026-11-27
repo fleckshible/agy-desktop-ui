@@ -1,7 +1,7 @@
 {
   "name": "agy-cli-hud",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Standalone Windows desktop UI for local agy CLI sessions over ACP",
   "type": "module",
   "main": "dist-electron/electron/main.js",
@@ -18,7 +18,7 @@
   },
   "build": {
     "appId": "com.agy.desktop",
-    "productName": "agy",
+    "productName": "Agy Desktop",
     "directories": {
       "output": "release"
     },
@@ -29,6 +29,7 @@
       "package.json"
     ],
     "win": {
+      "executableName": "AgyDesktop",
       "icon": "build/icon.ico",
       "target": [
         {
