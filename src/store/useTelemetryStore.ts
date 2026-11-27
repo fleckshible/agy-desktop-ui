@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 
 export type AgentState = 'IDLE' | 'THINKING' | 'TOOL_ACTIVE' | 'APPROVAL_GATE';
 export type StepStatus = 'running' | 'done' | 'rejected';
@@ -66,8 +67,11 @@ export interface FeedMessage {
 export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
+  thinkingTokens: number;
   cachedTokens: number;
   requests: number;
+  toolCalls: number;
+  activeTimeMs: number;
 }
 
 export interface ChatSession {
@@ -287,8 +291,11 @@ const INITIAL_SESSIONS: ChatSession[] = [
     tokenUsage: {
       inputTokens: 0,
       outputTokens: 0,
+      thinkingTokens: 0,
       cachedTokens: 0,
       requests: 0,
+      toolCalls: 0,
+      activeTimeMs: 0,
     },
   },
 ];
@@ -369,9 +376,11 @@ export interface TelemetryState {
   ) => void;
   setSessionPendingApproval: (approval: PendingApproval | null, sessionId?: string) => void;
   resolveSessionApproval: (decision: 'approved' | 'rejected', sessionId?: string) => void;
+  forceResetSession: (sessionId?: string) => void;
   appendSessionRunLog: (tag: RunLogTag, message: string, sessionId?: string) => void;
   setSessionActiveDiff: (diff: ActiveDiff | null, sessionId?: string) => void;
   addSessionTokens: (delta: Partial<TokenUsage>, sessionId?: string) => void;
+  resetUsageStats: () => void;
 }
 
 export function getActiveSession(state: TelemetryState): ChatSession {
@@ -389,7 +398,59 @@ function updateSessionById(
   return sessions.map((sess) => (sess.id === targetId ? updater(sess) : sess));
 }
 
-export const useTelemetryStore = create<TelemetryState>((set) => ({
+function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    return INITIAL_SESSIONS;
+  }
+  return sessions.map((sess) => {
+    const wasInterrupted = sess.agentState !== 'IDLE';
+    const usage = sess.tokenUsage ?? {
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      cachedTokens: 0,
+      requests: 0,
+      toolCalls: 0,
+      activeTimeMs: 0,
+    };
+    return {
+      ...sess,
+      agentState: 'IDLE',
+      pendingApproval: null,
+      tokenUsage: {
+        inputTokens: usage.inputTokens ?? 0,
+        outputTokens: usage.outputTokens ?? 0,
+        thinkingTokens: usage.thinkingTokens ?? 0,
+        cachedTokens: usage.cachedTokens ?? 0,
+        requests: usage.requests ?? 0,
+        toolCalls: usage.toolCalls ?? 0,
+        activeTimeMs: usage.activeTimeMs ?? 0,
+      },
+      steps: (sess.steps ?? []).map((st) => ({
+        ...st,
+        status: st.status === 'running' ? 'rejected' : st.status,
+        workers: (st.workers ?? []).map((w) =>
+          w.status === 'running' ? { ...w, status: 'rejected' as StepStatus } : w
+        ),
+      })),
+      runLog: wasInterrupted
+        ? [
+            ...(sess.runLog ?? []).slice(-(MAX_RUN_LOG - 1)),
+            {
+              id: `log-${++logSeq}`,
+              timestamp: formatTimestamp(),
+              tag: 'SYS' as RunLogTag,
+              message: 'session restored after reload (previous run interrupted)',
+            },
+          ]
+        : sess.runLog ?? [],
+    };
+  });
+}
+
+export const useTelemetryStore = create<TelemetryState>()(
+  persist(
+    (set) => ({
   activeTab: 'chat',
   sidebarOpen: true,
   ambientCoreEnabled: true,
@@ -523,8 +584,11 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
         tokenUsage: {
           inputTokens: 0,
           outputTokens: 0,
+          thinkingTokens: 0,
           cachedTokens: 0,
           requests: 0,
+          toolCalls: 0,
+          activeTimeMs: 0,
         },
       };
       return {
@@ -800,7 +864,6 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
       return {
         sessions: updateSessionById(s.sessions, targetId, (sess) => {
           const pending = sess.pendingApproval;
-          const status: StepStatus = decision === 'approved' ? 'done' : 'rejected';
           const logEntry: RunLogEntry = {
             id: `log-${++logSeq}`,
             timestamp: formatTimestamp(),
@@ -809,29 +872,41 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
               ? `${decision.toUpperCase()} · ${pending.id} (${pending.title})`
               : `${decision.toUpperCase()} · permission gate cleared`,
           };
-          const reply: FeedMessage = {
-            id: `msg-${++msgSeq}`,
-            role: 'assistant',
-            timestamp: formatTimestamp(),
-            content:
-              decision === 'approved'
-                ? `Applied patch${pending ? ` (${pending.title})` : ''}. Workspace changes verified cleanly.`
-                : `Permission rejected${pending ? ` (${pending.title})` : ''}. Workspace left untouched.`,
-          };
           return {
             ...sess,
             pendingApproval: null,
-            agentState: 'IDLE',
+            agentState: decision === 'approved' ? 'TOOL_ACTIVE' : 'THINKING',
             updatedAt: 'Just now',
-            steps: sess.steps.map((st) =>
-              st.status === 'running'
-                ? { ...st, status, durationMs: Date.now() - st.startedAt }
-                : st
-            ),
-            messages: [...sess.messages.slice(-49), reply],
             runLog: [...sess.runLog.slice(-(MAX_RUN_LOG - 1)), logEntry],
           };
         }),
+      };
+    }),
+
+  forceResetSession: (sessionId) =>
+    set((s) => {
+      const targetId = sessionId ?? s.activeSessionId;
+      return {
+        sessions: updateSessionById(s.sessions, targetId, (sess) => ({
+          ...sess,
+          agentState: 'IDLE',
+          pendingApproval: null,
+          steps: sess.steps.map((st) => ({
+            ...st,
+            status: st.status === 'running' ? 'done' : st.status,
+            durationMs:
+              st.status === 'running' ? Date.now() - st.startedAt : st.durationMs,
+            workers: st.workers.map((w) =>
+              w.status === 'running'
+                ? {
+                    ...w,
+                    status: 'rejected' as StepStatus,
+                    durationMs: Date.now() - w.startedAt,
+                  }
+                : w
+            ),
+          })),
+        })),
       };
     }),
 
@@ -874,10 +949,62 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
           tokenUsage: {
             inputTokens: sess.tokenUsage.inputTokens + (delta.inputTokens ?? 0),
             outputTokens: sess.tokenUsage.outputTokens + (delta.outputTokens ?? 0),
+            thinkingTokens:
+              sess.tokenUsage.thinkingTokens + (delta.thinkingTokens ?? 0),
             cachedTokens: sess.tokenUsage.cachedTokens + (delta.cachedTokens ?? 0),
             requests: sess.tokenUsage.requests + (delta.requests ?? 0),
+            toolCalls: sess.tokenUsage.toolCalls + (delta.toolCalls ?? 0),
+            activeTimeMs: sess.tokenUsage.activeTimeMs + (delta.activeTimeMs ?? 0),
           },
         })),
       };
     }),
-}));
+
+  resetUsageStats: () =>
+    set((s) => ({
+      sessions: s.sessions.map((sess) => ({
+        ...sess,
+        tokenUsage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          cachedTokens: 0,
+          requests: 0,
+          toolCalls: 0,
+          activeTimeMs: 0,
+        },
+      })),
+    })),
+    }),
+    {
+      name: 'agy-desktop-store-v1',
+      partialize: (state) => ({
+        sessions: state.sessions,
+        activeSessionId: state.activeSessionId,
+        defaultWorkspacePath: state.defaultWorkspacePath,
+        recentPaths: state.recentPaths,
+        approvalPolicy: state.approvalPolicy,
+        ambientCoreEnabled: state.ambientCoreEnabled,
+        extensions: state.extensions,
+        mcpServers: state.mcpServers,
+      }),
+      merge: (persistedState, currentState) => {
+        const persisted = (persistedState ?? {}) as Partial<TelemetryState>;
+        const sanitizedSessions = persisted.sessions
+          ? sanitizeRehydratedSessions(persisted.sessions)
+          : currentState.sessions;
+        const activeId =
+          persisted.activeSessionId &&
+          sanitizedSessions.some((s) => s.id === persisted.activeSessionId)
+            ? persisted.activeSessionId
+            : sanitizedSessions[0].id;
+        return {
+          ...currentState,
+          ...persisted,
+          sessions: sanitizedSessions,
+          activeSessionId: activeId,
+        };
+      },
+    }
+  )
+);

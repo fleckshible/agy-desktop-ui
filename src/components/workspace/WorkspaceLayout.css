@@ -2434,3 +2434,108 @@
 .is-electron .gm-sidebar__top input {
   -webkit-app-region: no-drag;
 }
+
+/* ============================================================================
+ * Live CLI-Style Inline Progress Feed
+ * ============================================================================ */
+
+@keyframes gmSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gm-spin-icon {
+  color: var(--icon-mono);
+  flex-shrink: 0;
+  animation: gmSpin 1s linear infinite;
+}
+
+.gm-live-progress {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gm-live-progress__head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.gm-live-progress__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--text-primary);
+  flex-shrink: 0;
+  animation: gmQuietPulse 1.3s ease-in-out infinite;
+}
+
+.gm-live-progress__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gm-live-progress__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gm-live-progress__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.gm-live-progress__item:hover {
+  border-color: var(--border-hover);
+  color: var(--text-primary);
+}
+
+.gm-live-progress__item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gm-live-progress__item-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gm-live-progress__item-meta {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.gm-live-progress__muted-icon {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}

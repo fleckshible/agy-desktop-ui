@@ -198,13 +198,21 @@ export function MinimalWebGLCanvas() {
     const motes = new THREE.Points(moteGeo, moteMat);
     scene.add(motes);
 
-    // Subscribe to active chat's agentState outside React render cycle
+    // Subscribe to active chat's agentState & any streaming activity outside React render cycle
     let currentAgentState: AgentState = getActiveSession(
       useTelemetryStore.getState()
     ).agentState;
+    let anyStreaming = useTelemetryStore
+      .getState()
+      .sessions.some(
+        (s) => s.agentState === 'THINKING' || s.agentState === 'TOOL_ACTIVE'
+      );
 
     const unsubscribe = useTelemetryStore.subscribe((state) => {
       currentAgentState = getActiveSession(state).agentState;
+      anyStreaming = state.sessions.some(
+        (s) => s.agentState === 'THINKING' || s.agentState === 'TOOL_ACTIVE'
+      );
     });
 
     // Damped mouse-parallax camera tracking
@@ -239,9 +247,23 @@ export function MinimalWebGLCanvas() {
     let elapsed = 0;
     let wavePhase = 0;
     let rafId = 0;
+    let lastRenderTime = 0;
+    let isDisposed = false;
 
-    const animate = () => {
+    const animate = (now: number) => {
+      if (isDisposed || document.hidden) {
+        rafId = 0;
+        return;
+      }
+
       rafId = window.requestAnimationFrame(animate);
+
+      // Cap at 30 FPS while any chat is actively streaming tokens
+      if (anyStreaming && now - lastRenderTime < 33) {
+        return;
+      }
+      lastRenderTime = now;
+
       const dt = Math.min(clock.getDelta(), 0.05);
       elapsed += dt;
 
@@ -305,10 +327,29 @@ export function MinimalWebGLCanvas() {
       renderer.render(scene, camera);
     };
 
-    rafId = window.requestAnimationFrame(animate);
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!isDisposed && !rafId) {
+        clock.getDelta(); // reset delta after pause
+        rafId = window.requestAnimationFrame(animate);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (!document.hidden) {
+      rafId = window.requestAnimationFrame(animate);
+    }
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      isDisposed = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubscribe();
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('resize', handleResize);

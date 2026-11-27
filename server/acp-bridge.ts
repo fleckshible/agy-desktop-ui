@@ -141,6 +141,13 @@ export interface AcpBridgeHandle {
   stop: () => Promise<void>;
 }
 
+interface PermissionOption {
+  optionId?: string;
+  id?: string;
+  kind?: string;
+  name?: string;
+}
+
 class AgySessionProcess {
   readonly chatId: string;
   cwd: string;
@@ -152,6 +159,7 @@ class AgySessionProcess {
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
   >();
+  private pendingPermissions = new Map<string, PermissionOption[]>();
   private broadcast: (payload: Record<string, unknown>) => void;
 
   constructor(
@@ -318,11 +326,18 @@ class AgySessionProcess {
         params: msg.params ?? {},
       });
     } else if (msg.method === 'session/request_permission') {
+      const params = msg.params ?? {};
+      const options = Array.isArray(params.options)
+        ? (params.options as PermissionOption[])
+        : [];
+      if (msg.id !== undefined) {
+        this.pendingPermissions.set(String(msg.id), options);
+      }
       this.broadcast({
         type: 'session/request_permission',
         chatId: this.chatId,
         rpcId: msg.id,
-        params: msg.params ?? {},
+        params,
       });
     }
   }
@@ -347,8 +362,8 @@ class AgySessionProcess {
     });
   }
 
-  async sendPrompt(text: string): Promise<void> {
-    await this.sendRequest('session/prompt', {
+  async sendPrompt(text: string): Promise<unknown> {
+    return await this.sendRequest('session/prompt', {
       sessionId: this.acpSessionId,
       prompt: [{ type: 'text', text }],
     });
@@ -358,17 +373,78 @@ class AgySessionProcess {
     await this.sendRequest('authenticate', { methodId: 'oauth-personal' });
   }
 
+  private pickOptionId(
+    options: PermissionOption[],
+    decision: 'approve' | 'reject'
+  ): string | null {
+    const getId = (opt: PermissionOption): string | null =>
+      typeof opt.optionId === 'string' && opt.optionId.length > 0
+        ? opt.optionId
+        : typeof opt.id === 'string' && opt.id.length > 0
+          ? opt.id
+          : null;
+
+    if (decision === 'approve') {
+      const preferredKinds = ['allow_once', 'allow_always'];
+      for (const kind of preferredKinds) {
+        const match = options.find((o) => o.kind === kind);
+        const id = match ? getId(match) : null;
+        if (id) return id;
+      }
+      const anyAllow = options.find(
+        (o) =>
+          (o.kind && o.kind.toLowerCase().includes('allow')) ||
+          (o.name && o.name.toLowerCase().includes('allow'))
+      );
+      if (anyAllow) {
+        const id = getId(anyAllow);
+        if (id) return id;
+      }
+      const firstId = options[0] ? getId(options[0]) : null;
+      return firstId ?? 'allow_once';
+    } else {
+      const preferredKinds = ['reject_once', 'reject_always'];
+      for (const kind of preferredKinds) {
+        const match = options.find((o) => o.kind === kind);
+        const id = match ? getId(match) : null;
+        if (id) return id;
+      }
+      const anyReject = options.find(
+        (o) =>
+          (o.kind && o.kind.toLowerCase().includes('reject')) ||
+          (o.name &&
+            (o.name.toLowerCase().includes('reject') ||
+              o.name.toLowerCase().includes('deny')))
+      );
+      return anyReject ? getId(anyReject) : null;
+    }
+  }
+
   replyPermission(rpcId: number | string, decision: 'approve' | 'reject'): void {
-    this.sendRaw({
-      jsonrpc: '2.0',
-      id: rpcId,
-      result: {
-        outcome:
-          decision === 'approve'
-            ? { outcome: 'selected', optionId: 'allow_once' }
-            : { outcome: 'cancelled' },
-      },
-    });
+    const key = String(rpcId);
+    const options = this.pendingPermissions.get(key) ?? [];
+    this.pendingPermissions.delete(key);
+
+    const chosenId = this.pickOptionId(options, decision);
+    const outcome =
+      chosenId !== null
+        ? { outcome: 'selected', optionId: chosenId }
+        : { outcome: 'cancelled' };
+
+    try {
+      this.sendRaw({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { outcome },
+      });
+    } catch (err) {
+      this.broadcast({
+        type: 'stderr',
+        chatId: this.chatId,
+        message: `Failed to write permission reply: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      this.broadcast({ type: 'prompt_done', chatId: this.chatId });
+    }
   }
 
   kill(): void {
@@ -395,6 +471,7 @@ class AgySessionProcess {
       pending.reject(new Error('agy acp process closed'));
     }
     this.pendingRpc.clear();
+    this.pendingPermissions.clear();
     this.proc = null;
     this.acpSessionId = null;
     this.readyPromise = null;
@@ -444,7 +521,21 @@ function createBridgeServer(port: number, host: string): Promise<AcpBridgeHandle
           const chatId = String(msg.chatId ?? '');
           if (!chatId) return;
 
-          if (type === 'prompt') {
+          if (type === 'warmup') {
+            const cwd = String(msg.cwd ?? '');
+            if (!cwd || !fs.existsSync(cwd)) return;
+            const mcpServers = Array.isArray(msg.mcpServers)
+              ? (msg.mcpServers as McpConfigInput[])
+              : [];
+            let proc = sessions.get(chatId);
+            if (!proc) {
+              proc = new AgySessionProcess(chatId, cwd, broadcast);
+              sessions.set(chatId, proc);
+            }
+            proc.ensureStarted(cwd, mcpServers).catch(() => {
+              // Silent warmup failure — real prompt will surface errors if needed
+            });
+          } else if (type === 'prompt') {
             const cwd = String(msg.cwd ?? process.cwd());
             const text = String(msg.text ?? '');
             const mcpServers = Array.isArray(msg.mcpServers)
@@ -459,8 +550,16 @@ function createBridgeServer(port: number, host: string): Promise<AcpBridgeHandle
 
             try {
               await proc.ensureStarted(cwd, mcpServers);
-              await proc.sendPrompt(text);
-              broadcast({ type: 'prompt_done', chatId });
+              const promptResult = await proc.sendPrompt(text);
+              const usage =
+                promptResult && typeof promptResult === 'object'
+                  ? (promptResult as Record<string, unknown>).usage
+                  : undefined;
+              broadcast({
+                type: 'prompt_done',
+                chatId,
+                ...(usage ? { usage } : {}),
+              });
             } catch (err) {
               broadcast({
                 type: 'stderr',

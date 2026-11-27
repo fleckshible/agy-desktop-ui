@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -18,6 +20,7 @@ import {
   FolderOpen,
   KeyRound,
   LayoutGrid,
+  Loader2,
   Plus,
   RotateCcw,
   Square,
@@ -30,6 +33,8 @@ import {
   PLANNER_MODELS,
   getActiveSession,
   useTelemetryStore,
+  type AgentState,
+  type FeedMessage,
   type StepItem,
   type ThinkingLevel,
 } from '../../store/useTelemetryStore';
@@ -165,6 +170,161 @@ function QuietTraceRow({ steps }: { steps: StepItem[] }) {
     </div>
   );
 }
+
+function LiveProgressFeed({
+  agentState,
+  steps,
+}: {
+  agentState: AgentState;
+  steps: StepItem[];
+}) {
+  const openInspectorTab = useTelemetryStore((s) => s.openInspectorTab);
+
+  // Gather active and recently completed tool calls from the latest steps
+  const recentSteps = steps.slice(-2);
+  const allWorkers = recentSteps.flatMap((st) => st.workers);
+  const activeWorker = [...allWorkers].reverse().find((w) => w.status === 'running');
+  const currentLabel = activeWorker
+    ? activeWorker.label
+    : agentState === 'TOOL_ACTIVE'
+      ? 'Running tool…'
+      : 'Thinking…';
+
+  return (
+    <div className="gm-live-progress" role="status" aria-live="polite">
+      <div className="gm-live-progress__head">
+        <span className="gm-live-progress__dot" />
+        <span className="gm-live-progress__label">{currentLabel}</span>
+      </div>
+
+      {allWorkers.length > 0 && (
+        <div className="gm-live-progress__list">
+          {allWorkers.slice(-6).map((w) => (
+            <button
+              key={w.id}
+              type="button"
+              className="gm-live-progress__item font-mono"
+              onClick={() => openInspectorTab('tasks')}
+            >
+              <span className="gm-live-progress__item-left">
+                {w.status === 'running' ? (
+                  <Loader2 size={13} strokeWidth={1.75} className="gm-spin-icon" />
+                ) : w.status === 'done' ? (
+                  <Check size={13} strokeWidth={1.75} className="gm-mono-icon" />
+                ) : (
+                  <X size={13} strokeWidth={1.75} className="gm-live-progress__muted-icon" />
+                )}
+                <span className="gm-live-progress__item-name">{w.label}</span>
+              </span>
+              <span className="gm-live-progress__item-meta">
+                {w.status === 'running'
+                  ? 'running'
+                  : w.durationMs > 0
+                    ? `${w.durationMs}ms`
+                    : w.status}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface MessageItemProps {
+  msg: FeedMessage;
+  showTrace: boolean;
+  traceSteps: StepItem[];
+  copied: boolean;
+  onCopy: (id: string, text: string) => void;
+  onInspectDiff: () => void;
+  onRegenerate: () => void;
+}
+
+const MessageItem = memo(function MessageItem({
+  msg,
+  showTrace,
+  traceSteps,
+  copied,
+  onCopy,
+  onInspectDiff,
+  onRegenerate,
+}: MessageItemProps) {
+  if (msg.role === 'user') {
+    return (
+      <div className="gm-msg-user-wrap">
+        <div className="gm-msg-user">{msg.content}</div>
+      </div>
+    );
+  }
+
+  return (
+    <article className="gm-msg-agent">
+      {showTrace && traceSteps.length > 0 && <QuietTraceRow steps={traceSteps} />}
+
+      <div className="gm-prose">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            code({ className, children, ...props }) {
+              const match = /language-(\w+)/.exec(className || '');
+              const raw = String(children).replace(/\n$/, '');
+              if (match || raw.includes('\n')) {
+                return (
+                  <CodeBlock language={match ? match[1] : 'text'} code={raw} />
+                );
+              }
+              return (
+                <code className="gm-inline-code font-mono" {...props}>
+                  {children}
+                </code>
+              );
+            },
+          }}
+        >
+          {msg.content}
+        </ReactMarkdown>
+      </div>
+
+      {/* Quiet Reply Action Bar */}
+      <div className="gm-reply-actions">
+        <button
+          type="button"
+          className="gm-reply-action"
+          onClick={() => onCopy(msg.id, msg.content)}
+          title="Copy reply"
+          aria-label="Copy reply"
+        >
+          {copied ? (
+            <Check size={15} strokeWidth={1.75} />
+          ) : (
+            <Copy size={15} strokeWidth={1.75} />
+          )}
+        </button>
+        <button
+          type="button"
+          className="gm-reply-action"
+          onClick={onInspectDiff}
+          title="Inspect diff"
+          aria-label="Inspect diff"
+        >
+          <FileCode2 size={15} strokeWidth={1.75} />
+        </button>
+        <button
+          type="button"
+          className="gm-reply-action"
+          onClick={onRegenerate}
+          title="Regenerate"
+          aria-label="Regenerate"
+        >
+          <RotateCcw size={15} strokeWidth={1.75} />
+        </button>
+      </div>
+    </article>
+  );
+});
+
+const EMPTY_STEPS: StepItem[] = [];
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   low: 'Low',
@@ -315,16 +475,24 @@ export function MainWorkspace() {
     }
   };
 
-  const handleCopyReply = (id: string, text: string) => {
+  const handleCopyReply = useCallback((id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
     setCopiedMsgId(id);
     window.setTimeout(() => setCopiedMsgId(null), 1400);
-  };
+  }, []);
 
-  const handleRegenerate = () => {
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-    dispatchPrompt(lastUser?.content ?? 'Regenerate the previous analysis.');
-  };
+  const handleInspectDiff = useCallback(() => {
+    openInspectorTab('changes');
+  }, [openInspectorTab]);
+
+  const handleRegenerate = useCallback(() => {
+    const store = useTelemetryStore.getState();
+    const sess = store.sessions.find((s) => s.id === sessionId);
+    const lastUser = sess ? [...sess.messages].reverse().find((m) => m.role === 'user') : undefined;
+    if (lastUser?.content) {
+      liveAcpClient.sendPrompt(sessionId, lastUser.content);
+    }
+  }, [sessionId]);
 
   const handlePathSave = (e: FormEvent) => {
     e.preventDefault();
@@ -393,89 +561,25 @@ export function MainWorkspace() {
 
           {messages.map((msg, idx) => {
             const isLast = idx === messages.length - 1;
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className="gm-msg-user-wrap">
-                  <div className="gm-msg-user">{msg.content}</div>
-                </div>
-              );
-            }
-
+            const showTrace = isLast && !isRunning && steps.length > 0;
             return (
-              <article key={msg.id} className="gm-msg-agent">
-                {isLast && steps.length > 0 && (
-                  <QuietTraceRow steps={steps.slice(-4)} />
-                )}
-
-                <div className="gm-prose">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      code({ className, children, ...props }) {
-                        const match = /language-(\w+)/.exec(className || '');
-                        const raw = String(children).replace(/\n$/, '');
-                        if (match || raw.includes('\n')) {
-                          return (
-                            <CodeBlock
-                              language={match ? match[1] : 'text'}
-                              code={raw}
-                            />
-                          );
-                        }
-                        return (
-                          <code className="gm-inline-code font-mono" {...props}>
-                            {children}
-                          </code>
-                        );
-                      },
-                    }}
-                  >
-                    {msg.content}
-                  </ReactMarkdown>
-                </div>
-
-                {/* Quiet Reply Action Bar */}
-                <div className="gm-reply-actions">
-                  <button
-                    type="button"
-                    className="gm-reply-action"
-                    onClick={() => handleCopyReply(msg.id, msg.content)}
-                    title="Copy reply"
-                    aria-label="Copy reply"
-                  >
-                    {copiedMsgId === msg.id ? (
-                      <Check size={15} strokeWidth={1.75} />
-                    ) : (
-                      <Copy size={15} strokeWidth={1.75} />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="gm-reply-action"
-                    onClick={() => openInspectorTab('changes')}
-                    title="Inspect diff"
-                    aria-label="Inspect diff"
-                  >
-                    <FileCode2 size={15} strokeWidth={1.75} />
-                  </button>
-                  <button
-                    type="button"
-                    className="gm-reply-action"
-                    onClick={handleRegenerate}
-                    title="Regenerate"
-                    aria-label="Regenerate"
-                  >
-                    <RotateCcw size={15} strokeWidth={1.75} />
-                  </button>
-                </div>
-              </article>
+              <MessageItem
+                key={msg.id}
+                msg={msg}
+                showTrace={showTrace}
+                traceSteps={showTrace ? steps.slice(-4) : EMPTY_STEPS}
+                copied={copiedMsgId === msg.id}
+                onCopy={handleCopyReply}
+                onInspectDiff={handleInspectDiff}
+                onRegenerate={handleRegenerate}
+              />
             );
           })}
 
-          {/* Show trace standalone if last message was user and steps are running */}
-          {messages.length > 0 &&
-            messages[messages.length - 1].role === 'user' &&
-            steps.length > 0 && <QuietTraceRow steps={steps.slice(-4)} />}
+          {/* Live CLI-style inline progress feed while actively running */}
+          {isRunning && (
+            <LiveProgressFeed agentState={agentState} steps={steps} />
+          )}
 
           {/* Clean Matte-Charcoal Inline Approval Gate */}
           {pendingApproval && (

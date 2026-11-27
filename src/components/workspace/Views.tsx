@@ -4,14 +4,15 @@ import {
   ArrowRight,
   Box,
   Check,
+  Clock,
   Cpu,
-  Database,
   FolderOpen,
-  Gauge,
   Plus,
   Puzzle,
+  RotateCcw,
   Server,
   ShieldCheck,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import {
@@ -29,6 +30,18 @@ function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
+}
+
+function formatDuration(ms: number): string {
+  if (ms <= 0) return '0s';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
 /* ============================================================================
@@ -424,33 +437,42 @@ export function PluginsView() {
 export function UsageView() {
   const sessions = useTelemetryStore((s) => s.sessions);
   const selectSession = useTelemetryStore((s) => s.selectSession);
+  const resetUsageStats = useTelemetryStore((s) => s.resetUsageStats);
 
   const totals = sessions.reduce(
     (acc, sess) => {
       acc.input += sess.tokenUsage.inputTokens;
       acc.output += sess.tokenUsage.outputTokens;
+      acc.thinking += sess.tokenUsage.thinkingTokens;
       acc.cached += sess.tokenUsage.cachedTokens;
       acc.requests += sess.tokenUsage.requests;
+      acc.toolCalls += sess.tokenUsage.toolCalls;
+      acc.activeTimeMs += sess.tokenUsage.activeTimeMs;
       if (sess.agentState !== 'IDLE') acc.activeCount += 1;
       return acc;
     },
-    { input: 0, output: 0, cached: 0, requests: 0, activeCount: 0 }
+    {
+      input: 0,
+      output: 0,
+      thinking: 0,
+      cached: 0,
+      requests: 0,
+      toolCalls: 0,
+      activeTimeMs: 0,
+      activeCount: 0,
+    }
   );
 
-  const totalTokens = totals.input + totals.output;
-  const weeklyBudget = 1_000_000;
-  const weeklyUsed = totalTokens + 215_000;
-  const quotaRemainPct = Math.max(
-    4,
-    Math.min(100, Math.round(((weeklyBudget - weeklyUsed) / weeklyBudget) * 100))
-  );
-  const cacheRate =
-    totals.input > 0 ? Math.round((totals.cached / totals.input) * 100) : 0;
+  const totalTokens = totals.input + totals.output + totals.thinking;
 
   const modelShare = MODEL_CATALOG.map((model) => {
     const matching = sessions.filter((s) => s.selectedModel === model.id);
     const tokens = matching.reduce(
-      (acc, s) => acc + s.tokenUsage.inputTokens + s.tokenUsage.outputTokens,
+      (acc, s) =>
+        acc +
+        s.tokenUsage.inputTokens +
+        s.tokenUsage.outputTokens +
+        s.tokenUsage.thinkingTokens,
       0
     );
     const reqs = matching.reduce((acc, s) => acc + s.tokenUsage.requests, 0);
@@ -465,11 +487,22 @@ export function UsageView() {
   return (
     <section className="gm-page">
       <div className="gm-page__inner">
-        <div className="gm-page__header">
-          <h1 className="gm-page__title">Usage</h1>
-          <p className="gm-page__subtitle">
-            Token throughput, cache efficiency, and per-chat session breakdown.
-          </p>
+        <div className="gm-page__header gm-page__header--row">
+          <div>
+            <h1 className="gm-page__title">Usage</h1>
+            <p className="gm-page__subtitle">
+              Real token counts, tool executions, active run time, and per-chat breakdown.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="gm-neutral-btn"
+            onClick={resetUsageStats}
+            title="Reset all tracked usage metrics to zero"
+          >
+            <RotateCcw size={14} strokeWidth={1.75} />
+            <span>Reset usage stats</span>
+          </button>
         </div>
 
         <div className="gm-usage-grid">
@@ -480,45 +513,45 @@ export function UsageView() {
             </div>
             <div className="gm-stat-card__val font-mono">{formatTokens(totalTokens)}</div>
             <div className="gm-stat-card__sub font-mono">
-              Weekly: {formatTokens(weeklyUsed)}
+              In {formatTokens(totals.input)} · Out {formatTokens(totals.output)}
             </div>
           </div>
 
           <div className="gm-stat-card">
             <div className="gm-stat-card__top">
-              <span>Quota Remaining</span>
-              <Gauge size={16} strokeWidth={1.75} className="gm-mono-icon" />
-            </div>
-            <div className="gm-stat-card__val font-mono">{quotaRemainPct}%</div>
-            <div className="gm-quota-bar">
-              <div
-                className="gm-quota-bar__fill"
-                style={{ width: `${quotaRemainPct}%` }}
-              />
-            </div>
-            <div className="gm-stat-card__sub">Resets in 4d 11h</div>
-          </div>
-
-          <div className="gm-stat-card">
-            <div className="gm-stat-card__top">
-              <span>Cache Hit Rate</span>
-              <Database size={16} strokeWidth={1.75} className="gm-mono-icon" />
-            </div>
-            <div className="gm-stat-card__val font-mono">{cacheRate}%</div>
-            <div className="gm-stat-card__sub font-mono">
-              {formatTokens(totals.cached)} cached
-            </div>
-          </div>
-
-          <div className="gm-stat-card">
-            <div className="gm-stat-card__top">
-              <span>Concurrent Runs</span>
+              <span>Thinking Tokens</span>
               <Activity size={16} strokeWidth={1.75} className="gm-mono-icon" />
             </div>
             <div className="gm-stat-card__val font-mono">
-              {totals.activeCount} / {sessions.length}
+              {formatTokens(totals.thinking)}
             </div>
-            <div className="gm-stat-card__sub">{totals.requests} requests</div>
+            <div className="gm-stat-card__sub font-mono">
+              {totals.cached > 0 ? `${formatTokens(totals.cached)} cached` : `${totals.requests} turns`}
+            </div>
+          </div>
+
+          <div className="gm-stat-card">
+            <div className="gm-stat-card__top">
+              <span>Tool Calls</span>
+              <Wrench size={16} strokeWidth={1.75} className="gm-mono-icon" />
+            </div>
+            <div className="gm-stat-card__val font-mono">{totals.toolCalls}</div>
+            <div className="gm-stat-card__sub font-mono">
+              {totals.requests} prompt{totals.requests === 1 ? '' : 's'}
+            </div>
+          </div>
+
+          <div className="gm-stat-card">
+            <div className="gm-stat-card__top">
+              <span>Active Time</span>
+              <Clock size={16} strokeWidth={1.75} className="gm-mono-icon" />
+            </div>
+            <div className="gm-stat-card__val font-mono">
+              {formatDuration(totals.activeTimeMs)}
+            </div>
+            <div className="gm-stat-card__sub font-mono">
+              {totals.activeCount} / {sessions.length} running
+            </div>
           </div>
         </div>
 
@@ -530,13 +563,13 @@ export function UsageView() {
                 <div className="gm-breakdown-row__head">
                   <span className="gm-breakdown-row__name">{item.name}</span>
                   <span className="gm-breakdown-row__meta font-mono">
-                    {formatTokens(item.tokens)} · {item.reqs} reqs ({item.pct}%)
+                    {formatTokens(item.tokens)} · {item.reqs} turns ({item.pct}%)
                   </span>
                 </div>
                 <div className="gm-breakdown-track">
                   <div
                     className="gm-breakdown-fill"
-                    style={{ width: `${Math.max(4, item.pct)}%` }}
+                    style={{ width: `${item.pct}%` }}
                   />
                 </div>
               </div>
@@ -557,22 +590,19 @@ export function UsageView() {
                   <th>Chat</th>
                   <th>Folder</th>
                   <th>Model</th>
-                  <th>Effort</th>
+                  <th>Turns</th>
+                  <th>Tools</th>
                   <th>Tokens</th>
-                  <th>Cache</th>
+                  <th>Time</th>
                 </tr>
               </thead>
               <tbody>
                 {sessions.map((sess) => {
                   const mod = MODEL_CATALOG.find((m) => m.id === sess.selectedModel);
                   const sessTotal =
-                    sess.tokenUsage.inputTokens + sess.tokenUsage.outputTokens;
-                  const sessCache =
-                    sess.tokenUsage.inputTokens > 0
-                      ? Math.round(
-                          (sess.tokenUsage.cachedTokens / sess.tokenUsage.inputTokens) * 100
-                        )
-                      : 0;
+                    sess.tokenUsage.inputTokens +
+                    sess.tokenUsage.outputTokens +
+                    sess.tokenUsage.thinkingTokens;
                   return (
                     <tr
                       key={sess.id}
@@ -591,9 +621,12 @@ export function UsageView() {
                         {getFolderBasename(sess.workspacePath)}
                       </td>
                       <td>{mod?.shortName ?? sess.selectedModel}</td>
-                      <td className="gm-td-cap">{sess.thinkingLevel}</td>
+                      <td className="font-mono">{sess.tokenUsage.requests}</td>
+                      <td className="font-mono">{sess.tokenUsage.toolCalls}</td>
                       <td className="font-mono">{formatTokens(sessTotal)}</td>
-                      <td className="font-mono">{sessCache}%</td>
+                      <td className="font-mono">
+                        {formatDuration(sess.tokenUsage.activeTimeMs)}
+                      </td>
                     </tr>
                   );
                 })}
