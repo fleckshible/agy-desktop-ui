@@ -499,14 +499,58 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
   if (!Array.isArray(sessions) || sessions.length === 0) {
     return INITIAL_SESSIONS;
   }
+  const seenSessionIds = new Set<string>();
+
   return sessions.map((sess) => {
+    const rawId = typeof sess.id === 'string' ? sess.id.trim() : '';
+    const sessionId = !rawId || seenSessionIds.has(rawId) ? makeId('session') : rawId;
+    seenSessionIds.add(sessionId);
+
+    const seenMsgIds = new Set<string>();
+    const messages = (sess.messages ?? []).map((m) => {
+      const mId = typeof m.id === 'string' ? m.id.trim() : '';
+      const nextId = !mId || seenMsgIds.has(mId) ? makeId('msg') : mId;
+      seenMsgIds.add(nextId);
+      return nextId === m.id ? m : { ...m, id: nextId };
+    });
+
+    const seenStepIds = new Set<string>();
+    const steps = boundSteps(
+      (sess.steps ?? []).map((st) => {
+        const sId = typeof st.id === 'string' ? st.id.trim() : '';
+        const nextStepId = !sId || seenStepIds.has(sId) ? makeId('step') : sId;
+        seenStepIds.add(nextStepId);
+
+        const seenWorkerIds = new Set<string>();
+        const workers = (st.workers ?? []).map((w) => {
+          const wId = typeof w.id === 'string' ? w.id.trim() : '';
+          const nextWId = !wId || seenWorkerIds.has(wId) ? makeId('worker') : wId;
+          seenWorkerIds.add(nextWId);
+          return {
+            ...w,
+            id: nextWId,
+            status: w.status === 'running' ? ('rejected' as StepStatus) : w.status,
+          };
+        });
+
+        return {
+          ...st,
+          id: nextStepId,
+          status: st.status === 'running' ? ('rejected' as StepStatus) : st.status,
+          workers,
+        };
+      })
+    );
+
     const wasInterrupted = sess.agentState !== 'IDLE';
     const usage = sess.tokenUsage ?? emptyUsage();
     return {
       ...sess,
+      id: sessionId,
       agentState: 'IDLE',
       pendingApproval: null,
       pendingApprovals: [],
+      messages,
       tokenUsage: {
         inputTokens: usage.inputTokens ?? 0,
         outputTokens: usage.outputTokens ?? 0,
@@ -516,15 +560,7 @@ function sanitizeRehydratedSessions(sessions: ChatSession[]): ChatSession[] {
         toolCalls: usage.toolCalls ?? 0,
         activeTimeMs: usage.activeTimeMs ?? 0,
       },
-      steps: boundSteps(
-        (sess.steps ?? []).map((st) => ({
-          ...st,
-          status: st.status === 'running' ? 'rejected' : st.status,
-          workers: (st.workers ?? []).map((w) =>
-            w.status === 'running' ? { ...w, status: 'rejected' as StepStatus } : w
-          ),
-        }))
-      ),
+      steps,
       runLog: wasInterrupted
         ? [
             ...(sess.runLog ?? []).slice(-(MAX_RUN_LOG - 1)),
@@ -1155,7 +1191,7 @@ export const useTelemetryStore = create<TelemetryState>()(
     }),
     {
       name: 'agy-desktop-store-v1',
-      version: 3,
+      version: 4,
       storage: createJSONStorage(() => debouncedStateStorage),
       migrate: (persistedState: unknown, version: number) => {
         const state = (persistedState ?? {}) as Partial<TelemetryState>;
@@ -1173,12 +1209,8 @@ export const useTelemetryStore = create<TelemetryState>()(
               placeholderIds.has(srv.id) ? { ...srv, enabled: false } : srv
             );
         }
-        if (version < 3 && Array.isArray(state.sessions)) {
-          state.sessions = state.sessions.map((sess) => ({
-            ...sess,
-            pendingApprovals: [],
-            pendingApproval: null,
-          }));
+        if (version < 4 && Array.isArray(state.sessions)) {
+          state.sessions = sanitizeRehydratedSessions(state.sessions);
         }
         return state;
       },

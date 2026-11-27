@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Clock,
   FolderOpen,
@@ -50,22 +51,31 @@ export function Sidebar() {
   const [menuState, setMenuState] = useState<MenuState | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!menuState) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuState(null);
-      }
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (menuRef.current?.contains(target)) return;
+      if (triggerRef.current?.contains(target)) return;
+      setMenuState(null);
     };
     const onEsc = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') setMenuState(null);
     };
-    document.addEventListener('mousedown', onDocClick);
+    const onViewportChange = () => {
+      setMenuState(null);
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
     window.addEventListener('keydown', onEsc);
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
     return () => {
-      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('mousedown', onDocMouseDown);
       window.removeEventListener('keydown', onEsc);
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
     };
   }, [menuState]);
 
@@ -123,16 +133,22 @@ export function Sidebar() {
   ) => {
     e.stopPropagation();
     if (menuState?.sessionId === sessionId) {
+      triggerRef.current = null;
       setMenuState(null);
       return;
     }
+    triggerRef.current = e.currentTarget;
     const rect = e.currentTarget.getBoundingClientRect();
-    const menuHeight = 128;
+    const menuWidth = 212;
+    const menuHeight = 132;
     const top = Math.min(
-      window.innerHeight - menuHeight - 16,
-      Math.max(16, rect.bottom + 4)
+      window.innerHeight - menuHeight - 12,
+      Math.max(12, rect.bottom + 4)
     );
-    const left = Math.min(window.innerWidth - 220, Math.max(12, rect.left - 160));
+    const left = Math.min(
+      window.innerWidth - menuWidth - 12,
+      Math.max(12, rect.right - menuWidth)
+    );
     setMenuState({ sessionId, top, left });
   };
 
@@ -290,6 +306,7 @@ export function Sidebar() {
                         <button
                           type="button"
                           className="gm-history__act-btn"
+                          onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => openRowMenu(e, sess.id)}
                           title="Chat options"
                           aria-label="Chat options"
@@ -337,49 +354,57 @@ export function Sidebar() {
         </div>
       </aside>
 
-      {/* Fixed-position Per-Chat 3-Dots Menu (never clipped by sidebar scroll) */}
-      {menuState && menuSession && (
-        <div
-          ref={menuRef}
-          className="gm-chat-ctx-menu"
-          role="menu"
-          style={{ top: menuState.top, left: menuState.left }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="gm-chat-ctx-menu__item"
-            onClick={() => {
-              setMenuState(null);
-              setChangePathSessionId(menuSession.id);
-            }}
+      {/* Portalized Fixed-Position Per-Chat 3-Dots Menu (never clipped by sidebar overflow) */}
+      {menuState &&
+        menuSession &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="gm-chat-ctx-menu"
+            role="menu"
+            style={{ top: menuState.top, left: menuState.left }}
+            onMouseDown={(e) => e.stopPropagation()}
           >
-            <FolderOpen size={14} strokeWidth={1.75} />
-            <span>Change workspace path...</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="gm-chat-ctx-menu__item"
-            onClick={() => beginRename(menuSession.id, menuSession.title)}
-          >
-            <Pencil size={14} strokeWidth={1.75} />
-            <span>Rename</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="gm-chat-ctx-menu__item gm-chat-ctx-menu__item--danger"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleDelete(menuSession.id);
-            }}
-          >
-            <Trash2 size={14} strokeWidth={1.75} />
-            <span>Delete</span>
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              className="gm-chat-ctx-menu__item"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuState(null);
+                setChangePathSessionId(menuSession.id);
+              }}
+            >
+              <FolderOpen size={14} strokeWidth={1.75} />
+              <span>Change workspace path...</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="gm-chat-ctx-menu__item"
+              onClick={(e) => {
+                e.stopPropagation();
+                beginRename(menuSession.id, menuSession.title);
+              }}
+            >
+              <Pencil size={14} strokeWidth={1.75} />
+              <span>Rename</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="gm-chat-ctx-menu__item gm-chat-ctx-menu__item--danger"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleDelete(menuSession.id);
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.75} />
+              <span>Delete</span>
+            </button>
+          </div>,
+          document.body
+        )}
 
       {/* Modals */}
       <NewChatModal open={newChatOpen} onClose={() => setNewChatOpen(false)} />

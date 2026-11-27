@@ -2168,10 +2168,10 @@
   opacity: 1;
 }
 
-/* Per-Chat 3-Dots Context Menu (fixed position) */
+/* Per-Chat 3-Dots Context Menu (fixed position via portal) */
 .gm-chat-ctx-menu {
   position: fixed;
-  z-index: 60;
+  z-index: 1000;
   min-width: 204px;
   max-width: calc(100vw - 32px);
   max-height: calc(100dvh - 32px);
